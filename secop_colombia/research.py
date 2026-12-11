@@ -54,6 +54,9 @@ _PAA_MIN_YEAR = 2000
 _PAA_MAX_YEAR = 2100
 _PAA_MAX_SCAN_ROWS = _PAA_PAGE_SIZE * _PAA_MAX_PAGES
 _HISTORY_MAX_LIMIT = 30
+_UNSPSC_ITEM_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:[Vv]1\.?)?([0-9]{8})(?![A-Za-z0-9])"
+)
 
 # PAA columns are projected explicitly so contact details and other personal
 # fields in the upstream table never reach the caller.
@@ -341,7 +344,7 @@ def _normalize_unspsc(core: Any, value: Any) -> str:
 def _unspsc_tokens(value: Any) -> tuple[str, ...]:
     if not isinstance(value, str):
         return ()
-    return tuple(token for token in re.split(r"[^0-9]+", value) if token)
+    return tuple(match[1] for match in _UNSPSC_ITEM_RE.finditer(value))
 
 
 def _unspsc_matches(value: Any, code: str) -> bool:
@@ -446,10 +449,10 @@ def _scan_paa(
         for row in rows:
             if _unspsc_matches(row.get("categorias_unspsc"), unspsc_code):
                 matches.append(row)
-        if len(matches) >= offset + limit + 1:
-            break
         if len(rows) < _PAA_PAGE_SIZE:
             exhausted = True
+            break
+        if len(matches) >= offset + limit + 1:
             break
 
     page_cap_hit = (
@@ -534,7 +537,8 @@ def _paa_notes(
         else:
             notes.append(
                 "Zero rows were returned. This is an empty result, not an "
-                "upstream failure; verify the filters on the official portal."
+                "upstream failure. It applies only to this query and offset; "
+                "it does not prove that a plan has not been published."
             )
     if has_more:
         notes.append(
@@ -664,7 +668,7 @@ def search_paa(
         has_more = len(rows) > limit
         visible_raw = rows[:limit]
         scan_truncated = False
-        scan_exhausted = True
+        scan_exhausted = not has_more
 
     items: list[dict[str, Any]] = []
     rejected_urls = 0

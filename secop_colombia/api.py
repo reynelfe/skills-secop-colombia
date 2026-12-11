@@ -47,11 +47,13 @@ MAX_HISTORY_LIMIT = 30
 
 _SEARCH_PARAMS = (
     "text",
+    "text_scope",
     "entity",
     "nit",
     "department",
     "municipality",
     "unspsc",
+    "unspsc_scope",
     "modality",
     "status",
     "min_value",
@@ -82,6 +84,8 @@ _CONTRACT_PARAMS = (
 _PAA_PARAMS = ("text", "entity", "nit", "year", "unspsc", "limit", "offset")
 _HISTORY_PARAMS = ("contract_id", "limit")
 VIEW_VALUES = ("compact", "full")
+TEXT_SCOPE_VALUES = ("any", "title")
+UNSPSC_SCOPE_VALUES = ("principal", "any")
 
 
 class _BadRequest(ValueError):
@@ -324,11 +328,23 @@ def build_openapi(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> dict[st
                     "summary": "Search procurement processes",
                     "parameters": [
                         parameter("text", "Free-text query."),
+                        parameter(
+                            "text_scope",
+                            "Free-text scope: any uses Socrata $q; title searches only the title.",
+                            enum=list(TEXT_SCOPE_VALUES),
+                            default="any",
+                        ),
                         parameter("entity", "Contracting entity name."),
                         parameter("nit", "Contracting entity NIT."),
                         parameter("department", "Department name."),
                         parameter("municipality", "Municipality name."),
                         parameter("unspsc", "UNSPSC category code."),
+                        parameter(
+                            "unspsc_scope",
+                            "UNSPSC scope: principal only or also exact additional categories.",
+                            enum=list(UNSPSC_SCOPE_VALUES),
+                            default="principal",
+                        ),
                         parameter("modality", "Selection modality."),
                         parameter("status", "Process status."),
                         parameter(
@@ -768,11 +784,13 @@ class SecopRequestHandler(BaseHTTPRequestHandler):
             "search_processes",
             {
                 "text": params.get("text", ""),
+                "text_scope": params.get("text_scope", "any"),
                 "entity": params.get("entity", ""),
                 "nit": params.get("nit", ""),
                 "department": params.get("department", ""),
                 "municipality": params.get("municipality", ""),
                 "unspsc": params.get("unspsc", ""),
+                "unspsc_scope": params.get("unspsc_scope", "principal"),
                 "modality": params.get("modality", ""),
                 "status": params.get("status", ""),
                 "min_value": params.get("min_value", ""),

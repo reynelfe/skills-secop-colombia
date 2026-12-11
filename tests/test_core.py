@@ -12,6 +12,7 @@ from __future__ import annotations
 import io
 import http.client
 import json
+import ssl
 import sys
 import types
 import unittest
@@ -97,13 +98,42 @@ class _FakeOpener:
         self.exc = exc
         self.last_request = None
         self.last_timeout = None
+        self.calls = 0
 
     def open(self, request, timeout=None):
+        self.calls += 1
         self.last_request = request
         self.last_timeout = timeout
         if self.exc is not None:
             raise self.exc
         return self.response
+
+
+class _ScriptedOpener:
+    """Replay outcomes in order and record every attempt made by the core."""
+
+    def __init__(self, outcomes):
+        self._outcomes = list(outcomes)
+        self.requests = []
+        self.timeouts = []
+
+    @property
+    def calls(self):
+        return len(self.requests)
+
+    def open(self, request, timeout=None):
+        self.requests.append(request)
+        self.timeouts.append(timeout)
+        outcome = self._outcomes.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+
+def _http_error(code, body=b"", url=PROCESS_URL):
+    return urllib.error.HTTPError(
+        url, code, "upstream error", {}, io.BytesIO(body)
+    )
 
 
 class SourcesTests(unittest.TestCase):
@@ -323,6 +353,96 @@ class SearchProcessesTests(unittest.TestCase):
         )
         self.assertEqual(result["query"]["unspsc"], "85171500")
         self.assertTrue(any("principal category code" in n for n in result["notes"]))
+
+    def test_default_text_scope_sends_the_query_unchanged(self):
+        text = "salud 100% O'Higgins_x"
+        with mock.patch.object(
+            core, "_http_get", return_value=([_process_row()], 200, PROCESS_URL)
+        ) as http_get:
+            result = core.search_processes(text=text)
+        _dataset_id, params = http_get.call_args.args
+        params_map = dict(params)
+        self.assertEqual(params_map["$q"], text)
+        self.assertNotIn(
+            "nombre_del_procedimiento", params_map.get("$where", "")
+        )
+        self.assertEqual(result["query"]["text_scope"], "any")
+        self.assertEqual(result["envelope"]["filters"]["text_scope"], "any")
+        self.assertTrue(any("full-text search" in n for n in result["notes"]))
+
+    def test_title_text_scope_uses_sanitised_quoted_contains(self):
+        row = _process_row(nombre_del_procedimiento="Servicios de aseo")
+        with mock.patch.object(
+            core, "_http_get", return_value=([row], 200, PROCESS_URL)
+        ) as http_get:
+            result = core.search_processes(
+                text="ASEO 100%_O'Higgins",
+                text_scope="title",
+            )
+        _dataset_id, params = http_get.call_args.args
+        params_map = dict(params)
+        self.assertNotIn("$q", params_map)
+        self.assertIn(
+            "contains(lower(nombre_del_procedimiento), 'aseo 100 o''higgins')",
+            params_map["$where"],
+        )
+        self.assertEqual(result["query"]["text_scope"], "title")
+        self.assertEqual(result["envelope"]["filters"]["text_scope"], "title")
+        self.assertTrue(
+            any("substring search on nombre_del_procedimiento" in n for n in result["notes"])
+        )
+        self.assertTrue(
+            any("wildcard characters" in n for n in result["notes"])
+        )
+
+    def test_title_text_scope_requires_text_and_rejects_unknown_scope(self):
+        with self.assertRaises(ValueError):
+            core.search_processes(text_scope="title")
+        with self.assertRaises(ValueError):
+            core.search_processes(text="x", text_scope="description")
+        with self.assertRaises(ValueError):
+            core.search_processes(text="%_", text_scope="title")
+
+    def test_unspsc_any_scope_matches_exact_additional_tokens(self):
+        row = _process_row(
+            codigo_principal_de_categoria="V1.85171500",
+            categorias_adicionales="V148131501",
+        )
+        with mock.patch.object(
+            core, "_http_get", return_value=([row], 200, PROCESS_URL)
+        ) as http_get:
+            result = core.search_processes(
+                unspsc="48131501",
+                unspsc_scope="any",
+            )
+        _dataset_id, params = http_get.call_args.args
+        params_map = dict(params)
+        where = params_map["$where"]
+        self.assertIn("codigo_principal_de_categoria = 'V1.48131501'", where)
+        self.assertIn("categorias_adicionales = 'V148131501'", where)
+        self.assertIn(
+            "starts_with(categorias_adicionales, 'V148131501,')", where
+        )
+        self.assertIn(
+            "contains(categorias_adicionales, ', V148131501,')", where
+        )
+        self.assertIn("categorias_adicionales LIKE '%, V148131501'", where)
+        # The dotted published variant is also matched exactly.
+        self.assertIn("categorias_adicionales = 'V1.48131501'", where)
+        # No unfenced substring clause: shorter fragments cannot match.
+        self.assertNotIn("contains(categorias_adicionales, 'V148131501')", where)
+        self.assertIn(
+            "categorias_adicionales", params_map["$select"].split(",")
+        )
+        self.assertEqual(result["query"]["unspsc_scope"], "any")
+        self.assertEqual(result["envelope"]["filters"]["unspsc_scope"], "any")
+        self.assertTrue(any("exact additional-category tokens" in n for n in result["notes"]))
+
+    def test_unspsc_any_scope_requires_code_and_rejects_unknown_scope(self):
+        with self.assertRaises(ValueError):
+            core.search_processes(unspsc_scope="any")
+        with self.assertRaises(ValueError):
+            core.search_processes(unspsc="48131501", unspsc_scope="secondary")
 
     def test_full_view_projection_excludes_supplier_pii(self):
         with mock.patch.object(
@@ -860,7 +980,9 @@ class HttpLayerTests(unittest.TestCase):
 
     def test_http_get_uses_official_url_and_bounded_timeout(self):
         opener = _FakeOpener(_FakeResponse(body=b"[]"))
-        with mock.patch.object(core, "_OPENER", opener):
+        with mock.patch.object(core, "_OPENER", opener), mock.patch.object(
+            core, "_retry_pause"
+        ) as pause:
             rows, status, final = core._http_get(
                 "p6dx-8zbt", [("$limit", "1")]
             )
@@ -870,6 +992,8 @@ class HttpLayerTests(unittest.TestCase):
         self.assertTrue(opener.last_request.full_url.startswith(PROCESS_URL))
         self.assertEqual(opener.last_timeout, core.HTTP_TIMEOUT_SECONDS)
         self.assertLessEqual(core.HTTP_TIMEOUT_SECONDS, 60)
+        self.assertEqual(opener.calls, 1)
+        pause.assert_not_called()
 
     def test_http_error_becomes_secoperror_with_detail(self):
         body = json.dumps({"message": "Invalid SoQL"}).encode()
@@ -917,9 +1041,13 @@ class HttpLayerTests(unittest.TestCase):
                 raise http.client.IncompleteRead(b"partial")
 
         opener = _FakeOpener(_Broken())
-        with mock.patch.object(core, "_OPENER", opener):
+        with mock.patch.object(core, "_OPENER", opener), mock.patch.object(
+            core, "_retry_pause"
+        ) as pause:
             with self.assertRaises(core.SecopError):
                 core._http_get("p6dx-8zbt", [])
+        self.assertEqual(opener.calls, 2)
+        pause.assert_called_once_with(core.HTTP_RETRY_DELAY_SECONDS)
 
     def test_json_object_error_envelope_becomes_secoperror(self):
         body = json.dumps({"message": "bad request", "errorCode": "x"}).encode()
@@ -953,6 +1081,201 @@ class HttpLayerTests(unittest.TestCase):
         ):
             core._http_get("p6dx-8zbt", [])
         self.assertIsNone(opener.last_request.get_header("X-app-token"))
+
+
+class RetryTests(unittest.TestCase):
+    """Bounded single-retry behaviour for transient Socrata GET failures."""
+
+    def test_retry_policy_is_bounded_and_deterministic(self):
+        self.assertEqual(core.HTTP_RETRY_ATTEMPTS, 1)
+        self.assertGreater(core.HTTP_RETRY_DELAY_SECONDS, 0)
+        self.assertLessEqual(core.HTTP_RETRY_DELAY_SECONDS, 2)
+        with mock.patch.object(core.time, "sleep") as sleep:
+            core._retry_pause(core.HTTP_RETRY_DELAY_SECONDS)
+        sleep.assert_called_once_with(core.HTTP_RETRY_DELAY_SECONDS)
+
+    def test_transient_timeout_recovers_after_one_retry(self):
+        opener = _ScriptedOpener(
+            [TimeoutError("timed out"), _FakeResponse(body=b"[]")]
+        )
+        with mock.patch.object(core, "_OPENER", opener), mock.patch.object(
+            core, "_retry_pause"
+        ) as pause:
+            rows, status, final = core._http_get("p6dx-8zbt", [])
+        self.assertEqual(rows, [])
+        self.assertEqual(status, 200)
+        self.assertEqual(final, PROCESS_URL)
+        self.assertEqual(opener.calls, 2)
+        self.assertEqual(opener.timeouts, [core.HTTP_TIMEOUT_SECONDS] * 2)
+        pause.assert_called_once_with(core.HTTP_RETRY_DELAY_SECONDS)
+
+    def test_transient_gateway_errors_recover_after_one_retry(self):
+        for code in (502, 503, 504):
+            with self.subTest(code=code):
+                opener = _ScriptedOpener(
+                    [
+                        _http_error(code, b'{"message": "busy"}'),
+                        _FakeResponse(body=b"[]"),
+                    ]
+                )
+                with mock.patch.object(
+                    core, "_OPENER", opener
+                ), mock.patch.object(core, "_retry_pause") as pause:
+                    rows, _status, _final = core._http_get("p6dx-8zbt", [])
+                self.assertEqual(rows, [])
+                self.assertEqual(opener.calls, 2)
+                pause.assert_called_once_with(core.HTTP_RETRY_DELAY_SECONDS)
+
+    def test_incomplete_read_recovers_after_one_retry(self):
+        class _Broken(_FakeResponse):
+            def read(self, size=-1):
+                raise http.client.IncompleteRead(b"partial")
+
+        opener = _ScriptedOpener([_Broken(), _FakeResponse(body=b"[]")])
+        with mock.patch.object(core, "_OPENER", opener), mock.patch.object(
+            core, "_retry_pause"
+        ) as pause:
+            rows, _status, _final = core._http_get("p6dx-8zbt", [])
+        self.assertEqual(rows, [])
+        self.assertEqual(opener.calls, 2)
+        pause.assert_called_once_with(core.HTTP_RETRY_DELAY_SECONDS)
+
+    def test_connection_url_error_recovers_after_one_retry(self):
+        opener = _ScriptedOpener(
+            [
+                urllib.error.URLError(ConnectionResetError("reset by peer")),
+                _FakeResponse(body=b"[]"),
+            ]
+        )
+        with mock.patch.object(core, "_OPENER", opener), mock.patch.object(
+            core, "_retry_pause"
+        ) as pause:
+            rows, _status, _final = core._http_get("p6dx-8zbt", [])
+        self.assertEqual(rows, [])
+        self.assertEqual(opener.calls, 2)
+        pause.assert_called_once_with(core.HTTP_RETRY_DELAY_SECONDS)
+
+    def test_retry_budget_stops_after_one_extra_attempt(self):
+        opener = _ScriptedOpener(
+            [
+                urllib.error.URLError(TimeoutError("timed out")),
+                urllib.error.URLError(TimeoutError("timed out")),
+            ]
+        )
+        with mock.patch.object(core, "_OPENER", opener), mock.patch.object(
+            core, "_retry_pause"
+        ) as pause:
+            with self.assertRaises(core.SecopError) as ctx:
+                core._http_get("p6dx-8zbt", [])
+        self.assertEqual(opener.calls, 2)
+        pause.assert_called_once_with(core.HTTP_RETRY_DELAY_SECONDS)
+        self.assertEqual(ctx.exception.dataset_id, "p6dx-8zbt")
+        self.assertIsNone(ctx.exception.status)
+
+    def test_exhausted_retry_preserves_http_status(self):
+        opener = _ScriptedOpener([_http_error(503), _http_error(503)])
+        with mock.patch.object(core, "_OPENER", opener), mock.patch.object(
+            core, "_retry_pause"
+        ) as pause:
+            with self.assertRaises(core.SecopError) as ctx:
+                core._http_get("p6dx-8zbt", [])
+        self.assertEqual(opener.calls, 2)
+        pause.assert_called_once_with(core.HTTP_RETRY_DELAY_SECONDS)
+        self.assertEqual(ctx.exception.status, 503)
+        self.assertEqual(ctx.exception.dataset_id, "p6dx-8zbt")
+
+    def test_permanent_http_errors_are_not_retried(self):
+        for code in (400, 401, 403, 404, 409, 429, 500):
+            with self.subTest(code=code):
+                opener = _ScriptedOpener(
+                    [_http_error(code, b'{"message": "rejected"}')]
+                )
+                with mock.patch.object(
+                    core, "_OPENER", opener
+                ), mock.patch.object(core, "_retry_pause") as pause:
+                    with self.assertRaises(core.SecopError) as ctx:
+                        core._http_get("p6dx-8zbt", [])
+                self.assertEqual(opener.calls, 1)
+                pause.assert_not_called()
+                self.assertEqual(ctx.exception.status, code)
+                if code == 429:
+                    self.assertIn("wait", str(ctx.exception))
+
+    def test_tls_failures_are_not_retried(self):
+        reasons = (
+            ssl.SSLCertVerificationError("certificate verify failed"),
+            ssl.SSLError("handshake failure"),
+        )
+        for reason in reasons:
+            with self.subTest(reason=type(reason).__name__):
+                opener = _ScriptedOpener([urllib.error.URLError(reason)])
+                with mock.patch.object(
+                    core, "_OPENER", opener
+                ), mock.patch.object(core, "_retry_pause") as pause:
+                    with self.assertRaises(core.SecopError):
+                        core._http_get("p6dx-8zbt", [])
+                self.assertEqual(opener.calls, 1)
+                pause.assert_not_called()
+
+        opener = _ScriptedOpener([ssl.SSLError("bad record mac")])
+        with mock.patch.object(core, "_OPENER", opener), mock.patch.object(
+            core, "_retry_pause"
+        ) as pause:
+            with self.assertRaises(core.SecopError):
+                core._http_get("p6dx-8zbt", [])
+        self.assertEqual(opener.calls, 1)
+        pause.assert_not_called()
+
+    def test_schema_size_and_json_errors_are_not_retried(self):
+        payloads = (
+            b"not-json",
+            b'{"message": "object envelope"}',
+            b"[1,2,3]",
+            b'[{"other": "x"}]',
+            b"x" * 11,
+        )
+        for body in payloads:
+            with self.subTest(body=body[:20]):
+                opener = _ScriptedOpener([_FakeResponse(body=body)])
+                with mock.patch.object(
+                    core, "_OPENER", opener
+                ), mock.patch.object(
+                    core, "_retry_pause"
+                ) as pause, mock.patch.object(core, "MAX_BODY_BYTES", 10):
+                    with self.assertRaises(core.SecopError):
+                        core._http_get(
+                            "p6dx-8zbt",
+                            [],
+                            required_identifier="id_del_proceso",
+                        )
+                self.assertEqual(opener.calls, 1)
+                pause.assert_not_called()
+
+    def test_redirect_and_final_url_guard_are_not_retried(self):
+        cases = (
+            core.SecopError("Refusing HTTP redirect", status=302),
+            _FakeResponse(body=b"[]", url="https://evil.example/x"),
+        )
+        for outcome in cases:
+            with self.subTest(outcome=type(outcome).__name__):
+                opener = _ScriptedOpener([outcome])
+                with mock.patch.object(
+                    core, "_OPENER", opener
+                ), mock.patch.object(core, "_retry_pause") as pause:
+                    with self.assertRaises(core.SecopError):
+                        core._http_get("p6dx-8zbt", [])
+                self.assertEqual(opener.calls, 1)
+                pause.assert_not_called()
+
+    def test_invalid_filters_never_reach_the_network(self):
+        opener = _ScriptedOpener([])
+        with mock.patch.object(core, "_OPENER", opener), mock.patch.object(
+            core, "_retry_pause"
+        ) as pause:
+            with self.assertRaises(ValueError):
+                core.search_processes(min_value="1e6")
+        self.assertEqual(opener.calls, 0)
+        pause.assert_not_called()
 
 
 class DateBoundTests(unittest.TestCase):

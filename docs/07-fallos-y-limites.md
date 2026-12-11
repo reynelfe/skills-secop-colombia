@@ -36,6 +36,8 @@ Qué hacer:
 | NIT no coincide | Texto vs número, ceros, dígito de verificación | Normaliza y documenta |
 | No se puede unir proceso y contrato | No hay llave foránea estable | Cruza por NIT, referencia, fechas y URL |
 
+Las consultas GET a Socrata tienen como máximo **un reintento automático** ante fallos transitorios de transporte o HTTP 502/503/504. No se reintenta un 429 ni se convierte un fallo persistente en una página vacía. Si falla una fuente durante un barrido, conserva las páginas exitosas y registra la fuente, filtros y página fallida.
+
 ## Problemas de datos que debes declarar
 
 - **Duplicados exactos**: se observaron IDs de proceso con dos filas idénticas. Deduplica antes de contar.

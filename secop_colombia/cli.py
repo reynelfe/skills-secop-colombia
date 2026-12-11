@@ -8,7 +8,7 @@ same machine clients.  All output is UTF-8.
 Exit codes
 ----------
 0   success (or ``--help``)
-1   upstream/network failure or missing core module
+1   upstream/network failure, incomplete radar or missing core module
 2   invalid command-line arguments or invalid core arguments
 """
 
@@ -194,6 +194,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  secop contracts --contract-id CO1.PCCNTR.8720065\n"
             "  secop paa --text salud --year 2026 --unspsc 85100000\n"
             "  secop history CO1.PCCNTR.8720065 --limit 10\n"
+            "  secop radar perfil.json --state barrido.secop-state.json\n"
             "  secop sources\n"
             "  secop serve --host 127.0.0.1 --port 8765\n"
             "\n"
@@ -205,7 +206,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(
         dest="command",
         required=True,
-        metavar="{search,process,contracts,paa,history,sources,serve}",
+        metavar="{search,process,contracts,paa,history,radar,sources,serve}",
     )
 
     search = sub.add_parser(
@@ -214,11 +215,25 @@ def build_parser() -> argparse.ArgumentParser:
         description="Search SECOP processes using public filters.",
     )
     search.add_argument("--text", default="", help="free-text query")
+    search.add_argument(
+        "--text-scope",
+        dest="text_scope",
+        choices=("any", "title"),
+        default="any",
+        help="free-text scope: any uses $q; title uses a title substring",
+    )
     search.add_argument("--entity", default="", help="contracting entity name")
     search.add_argument("--nit", default="", help="contracting entity NIT")
     search.add_argument("--department", default="", help="department name")
     search.add_argument("--municipality", default="", help="municipality name")
     search.add_argument("--unspsc", default="", help="UNSPSC category code")
+    search.add_argument(
+        "--unspsc-scope",
+        dest="unspsc_scope",
+        choices=("principal", "any"),
+        default="principal",
+        help="UNSPSC scope: principal only or also additional categories",
+    )
     search.add_argument("--modality", default="", help="selection modality")
     search.add_argument("--status", default="", help="process status")
     search.add_argument(
@@ -396,6 +411,18 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--host", default="127.0.0.1", help="loopback host")
     serve.add_argument("--port", type=_port, default=8765, metavar="N")
 
+    radar = sub.add_parser(
+        "radar", help="run or resume independent search lanes from a JSON profile"
+    )
+    radar.add_argument("config", metavar="CONFIG", help="JSON profile")
+    radar.add_argument(
+        "--state", required=True, metavar="FILE", help="local JSON checkpoint file"
+    )
+    radar.add_argument(
+        "--max-pages", type=int, default=12, metavar="N",
+        help="maximum new pages per lane in this run (default: 12)",
+    )
+
     return parser
 
 
@@ -476,11 +503,13 @@ def _dispatch(args: argparse.Namespace) -> dict[str, Any]:
         return _call_core(
             "search_processes",
             text=args.text,
+            text_scope=args.text_scope,
             entity=args.entity,
             nit=args.nit,
             department=args.department,
             municipality=args.municipality,
             unspsc=args.unspsc,
+            unspsc_scope=args.unspsc_scope,
             modality=args.modality,
             status=args.status,
             min_value=args.min_value,
@@ -533,6 +562,14 @@ def _dispatch(args: argparse.Namespace) -> dict[str, Any]:
             contract_id=args.contract_id,
             limit=args.limit,
         )
+    if args.command == "radar":
+        radar = importlib.import_module("secop_colombia.radar")
+        try:
+            return radar.run_radar(args.config, args.state, max_pages=args.max_pages)
+        except ValueError as exc:
+            raise _CliError(2, "invalid", str(exc)) from exc
+        except OSError as exc:
+            raise _CliError(1, "local_io", str(exc)) from exc
     if args.command == "sources":
         return _call_core("sources")
     raise AssertionError(f"unhandled command: {args.command}")
@@ -577,11 +614,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return exc.code
 
     _write_json(payload)
-    # ``get_contract_history`` can return ``ok: false`` together with
-    # complementary sources when only the base source failed.  Preserve that
-    # payload verbatim, but signal the upstream degradation with exit code 1.
+    # Preserve partial evidence, while making incomplete runs detectable
+    # through the shell exit status.
     if (
-        args.command == "history"
+        args.command in {"history", "radar"}
         and isinstance(payload, dict)
         and payload.get("ok") is False
     ):

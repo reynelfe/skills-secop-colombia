@@ -4,16 +4,17 @@ El repositorio incluye tres interfaces sobre el mismo núcleo de lectura. Ningun
 
 ## CLI `secop`
 
-Salida: **JSON UTF-8** por `stdout`. Los errores también son JSON (`{"ok": false, "error": {...}}`) y el código de salida es `0` (éxito), `1` (fallo de fuente/red) o `2` (argumentos inválidos).
+Salida: **JSON UTF-8** por `stdout`. Los errores también son JSON (`{"ok": false, "error": {...}}`) y el código de salida es `0` (éxito), `1` (fallo o barrido incompleto) o `2` (argumentos inválidos).
 
 | Comando | Opciones verificadas |
 |---|---|
 | `secop sources` | Ninguna. Lista el catálogo de fuentes principales; **no prueba conectividad** (funciona offline). Para datasets adicionales usa Socrata |
-| `secop search` | `--text`, `--entity`, `--nit`, filtros comunes, `--since`, `--until`, `--limit` (1–100), `--offset` |
+| `secop search` | `--text`, `--text-scope any\|title`, `--unspsc-scope principal\|any`, `--entity`, `--nit`, filtros comunes, `--since`, `--until`, `--limit` (1–100), `--offset` |
 | `secop process` | `REFERENCIA` (posicional), `--nit`, `--limit` (1–200) |
 | `secop contracts` | `--process-id`, `--contract-id`, `--entity`, `--nit`, filtros comunes, `--limit` (1–100), `--offset` |
 | `secop paa` | `--text`, `--entity`, `--nit`, `--year`, `--unspsc`, `--limit`, `--offset` |
 | `secop history` | ID contractual `CO1.PCCNTR...` (posicional), `--limit` (1–30) |
+| `secop radar` | `CONFIG` (perfil JSON), `--state` (archivo local), `--max-pages` |
 | `secop serve` | `--host` (solo loopback), `--port` (por defecto 8765) |
 
 ### Ejemplos
@@ -67,7 +68,7 @@ Características: **GET-only**, solo loopback (rechaza `0.0.0.0` y direcciones n
 |---|---|
 | `GET /health` | Ninguno |
 | `GET /sources` | Ninguno |
-| `GET /processes` | `text`, `entity`, `nit`, filtros comunes, `since`, `until`, `limit`, `offset` |
+| `GET /processes` | `text`, `text_scope`, `unspsc_scope`, `entity`, `nit`, filtros comunes, `since`, `until`, `limit`, `offset` |
 | `GET /process` | `reference` (obligatorio), `nit`, `limit` |
 | `GET /contracts` | `process_id`, `contract_id`, `entity`, `nit`, filtros comunes, `limit`, `offset` |
 | `GET /paa` | `text`, `entity`, `nit`, `year`, `unspsc`, `limit`, `offset` |
@@ -85,6 +86,7 @@ curl -s 'http://127.0.0.1:8765/contract-history?contract_id=CO1.PCCNTR.8720065&l
 ```
 
 `/openapi.json` describe la API que realmente se sirve. No hay endpoints de escritura; un `POST` recibe `405`.
+El barrido que guarda estado local se ejecuta solo desde la CLI.
 En las búsquedas, los filtros comunes tienen los mismos nombres que en CLI, con guion bajo: por ejemplo, `min_value`. Un historial válido puede ser parcial aunque la API responda `200`; revisa el estado de cada fuente dentro del JSON. Si falla la fuente contractual principal, la API indica `502` y la CLI sale con código `1`, pero el cuerpo conserva lo que devolvieron las fuentes complementarias.
 
 ## MCP (opcional)

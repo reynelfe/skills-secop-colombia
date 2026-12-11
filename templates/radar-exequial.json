@@ -1,0 +1,32 @@
+{
+  "lanes": [
+    {
+      "id": "procesos-titulo",
+      "source": "processes",
+      "filters": {
+        "text": "exequial",
+        "text_scope": "title",
+        "since": "2026-01-01",
+        "until": "2026-12-31"
+      }
+    },
+    {
+      "id": "procesos-codigo",
+      "source": "processes",
+      "filters": {
+        "unspsc": "85171500",
+        "unspsc_scope": "any",
+        "since": "2026-01-01",
+        "until": "2026-12-31"
+      }
+    },
+    {
+      "id": "paa-exequial",
+      "source": "paa",
+      "filters": {
+        "year": 2026,
+        "text": "exequial"
+      }
+    }
+  ]
+}
