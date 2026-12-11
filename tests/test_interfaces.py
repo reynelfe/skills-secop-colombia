@@ -54,6 +54,13 @@ class FakeCore:
         entity: str = "",
         nit: str = "",
         department: str = "",
+        municipality: str = "",
+        unspsc: str = "",
+        modality: str = "",
+        status: str = "",
+        min_value: str = "",
+        max_value: str = "",
+        view: str = "full",
         since: str = "",
         until: str = "",
         limit: int = 20,
@@ -66,6 +73,13 @@ class FakeCore:
                 "entity": entity,
                 "nit": nit,
                 "department": department,
+                "municipality": municipality,
+                "unspsc": unspsc,
+                "modality": modality,
+                "status": status,
+                "min_value": min_value,
+                "max_value": max_value,
+                "view": view,
                 "since": since,
                 "until": until,
                 "limit": limit,
@@ -88,6 +102,14 @@ class FakeCore:
         contract_id: str = "",
         entity: str = "",
         nit: str = "",
+        department: str = "",
+        municipality: str = "",
+        unspsc: str = "",
+        modality: str = "",
+        status: str = "",
+        min_value: str = "",
+        max_value: str = "",
+        view: str = "full",
         limit: int = 20,
         offset: int = 0,
     ) -> dict:
@@ -98,6 +120,14 @@ class FakeCore:
                 "contract_id": contract_id,
                 "entity": entity,
                 "nit": nit,
+                "department": department,
+                "municipality": municipality,
+                "unspsc": unspsc,
+                "modality": modality,
+                "status": status,
+                "min_value": min_value,
+                "max_value": max_value,
+                "view": view,
                 "limit": limit,
                 "offset": offset,
             },
@@ -107,11 +137,80 @@ class FakeCore:
         return self._record("sources", {})
 
 
+class FakeResearch:
+    """Deterministic, side-effect-free implementation of the research interface."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict]] = []
+
+    def _record(self, name: str, params: dict) -> dict:
+        self.calls.append((name, params))
+        return {"tool": name, "params": params}
+
+    def search_paa(
+        self,
+        *,
+        text: str = "",
+        entity: str = "",
+        nit: str = "",
+        year: int | None = None,
+        unspsc: str = "",
+        limit: int = 20,
+        offset: int = 0,
+    ) -> dict:
+        return self._record(
+            "search_paa",
+            {
+                "text": text,
+                "entity": entity,
+                "nit": nit,
+                "year": year,
+                "unspsc": unspsc,
+                "limit": limit,
+                "offset": offset,
+            },
+        )
+
+    def get_contract_history(self, contract_id: str, *, limit: int = 10) -> dict:
+        return self._record(
+            "get_contract_history",
+            {"contract_id": contract_id, "limit": limit},
+        )
+
+
+# Focused fixture shared by the CLI, API and MCP partial-failure tests: the
+# base source failed, but complementary sources were still preserved.
+PAA_YEAR_MIN = 2000
+PAA_YEAR_MAX = 2100
+PARTIAL_HISTORY_PAYLOAD = {
+    "ok": False,
+    "error": {
+        "type": "upstream",
+        "message": "base contract source failed",
+    },
+    "contract_id": "CO1.PCCNTR.8720065",
+    "history": [],
+    "sources": [
+        {"key": "base", "ok": False, "rows": []},
+        {
+            "key": "complementary",
+            "ok": True,
+            "rows": [{"id": "C-1", "value": "1000"}],
+        },
+    ],
+    "notes": ["complementary sources are preserved"],
+}
+
+
 class FakeCoreMixin(unittest.TestCase):
     def setUp(self) -> None:
         super().setUp()
         self.fake = FakeCore()
         patcher = mock.patch.object(cli_mod, "_core", self.fake)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.fake_research = FakeResearch()
+        patcher = mock.patch.object(cli_mod, "_research", self.fake_research)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -134,6 +233,24 @@ class CoreResolutionTests(unittest.TestCase):
             with mock.patch.object(cli_mod, "_core", None):
                 with self.assertRaises(cli_mod.CoreUnavailableError):
                     cli_mod.get_core()
+
+    def test_get_research_imports_only_dot_research(self) -> None:
+        module = mock.Mock()
+        with mock.patch.object(
+            cli_mod.importlib, "import_module", return_value=module
+        ) as importer:
+            with mock.patch.object(cli_mod, "_research", None):
+                self.assertIs(cli_mod.get_research(), module)
+        importer.assert_called_once_with("secop_colombia.research")
+
+    def test_get_research_rejects_incomplete_module(self) -> None:
+        module = types.SimpleNamespace(search_paa=lambda **kwargs: {})
+        with mock.patch.object(
+            cli_mod.importlib, "import_module", return_value=module
+        ):
+            with mock.patch.object(cli_mod, "_research", None):
+                with self.assertRaises(cli_mod.ResearchUnavailableError):
+                    cli_mod.get_research()
 
     def test_is_secop_error_does_not_match_by_class_name(self) -> None:
         duck = type("SecopError", (Exception,), {})
@@ -186,12 +303,56 @@ class CliTests(FakeCoreMixin):
                 "entity": "Alcaldía de Cali",
                 "nit": "900123456",
                 "department": "Valle del Cauca",
+                "municipality": "",
+                "unspsc": "",
+                "modality": "",
+                "status": "",
+                "min_value": "",
+                "max_value": "",
+                "view": "full",
                 "since": "2024-01-01",
                 "until": "2024-12-31",
                 "limit": 7,
                 "offset": 3,
             },
         )
+
+    def test_search_forwards_extended_filters_as_strings(self) -> None:
+        code, out = self.run_cli(
+            "search",
+            "--municipality",
+            "Santiago de Cali",
+            "--unspsc",
+            "85100000",
+            "--modality",
+            "Licitación pública",
+            "--status",
+            "En ejecución",
+            "--min-value",
+            "1.000.000",
+            "--max-value",
+            "9.999.999,50",
+            "--view",
+            "compact",
+        )
+        self.assertEqual(code, 0)
+        params = json.loads(out)["params"]
+        self.assertEqual(params["municipality"], "Santiago de Cali")
+        self.assertEqual(params["unspsc"], "85100000")
+        self.assertEqual(params["modality"], "Licitación pública")
+        self.assertEqual(params["status"], "En ejecución")
+        self.assertEqual(params["min_value"], "1.000.000")
+        self.assertEqual(params["max_value"], "9.999.999,50")
+        self.assertEqual(params["view"], "compact")
+        for name in ("municipality", "unspsc", "modality", "status", "min_value", "max_value", "view"):
+            self.assertIsInstance(params[name], str)
+
+    def test_invalid_view_is_usage_error(self) -> None:
+        for command in (("search",), ("contracts",)):
+            with self.subTest(command=command):
+                code, out = self.run_cli(*command, "--view", "summary")
+                self.assertEqual(code, 2)
+                self.assertFalse(json.loads(out)["ok"])
 
     def test_search_defaults(self) -> None:
         code, out = self.run_cli("search")
@@ -200,6 +361,8 @@ class CliTests(FakeCoreMixin):
         self.assertEqual(params["limit"], 20)
         self.assertEqual(params["offset"], 0)
         self.assertEqual(params["text"], "")
+        self.assertEqual(params["view"], "full")
+        self.assertEqual(params["min_value"], "")
 
     def test_process_uses_positional_reference(self) -> None:
         code, out = self.run_cli(
@@ -234,6 +397,165 @@ class CliTests(FakeCoreMixin):
         self.assertEqual(payload["tool"], "search_contracts")
         self.assertEqual(payload["params"]["contract_id"], "C-9")
         self.assertEqual(payload["params"]["offset"], 2)
+
+    def test_contracts_forward_extended_filters(self) -> None:
+        code, out = self.run_cli(
+            "contracts",
+            "--department",
+            "Antioquia",
+            "--municipality",
+            "Medellín",
+            "--unspsc",
+            "80111600",
+            "--modality",
+            "Contratación directa",
+            "--status",
+            "Celebrado",
+            "--min-value",
+            "500.000",
+            "--max-value",
+            "5.000.000",
+            "--view",
+            "compact",
+        )
+        self.assertEqual(code, 0)
+        params = json.loads(out)["params"]
+        self.assertEqual(params["department"], "Antioquia")
+        self.assertEqual(params["municipality"], "Medellín")
+        self.assertEqual(params["unspsc"], "80111600")
+        self.assertEqual(params["modality"], "Contratación directa")
+        self.assertEqual(params["status"], "Celebrado")
+        self.assertEqual(params["min_value"], "500.000")
+        self.assertEqual(params["max_value"], "5.000.000")
+        self.assertEqual(params["view"], "compact")
+
+    def test_paa_defaults(self) -> None:
+        code, out = self.run_cli("paa")
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        self.assertEqual(payload["tool"], "search_paa")
+        self.assertEqual(
+            payload["params"],
+            {
+                "text": "",
+                "entity": "",
+                "nit": "",
+                "year": None,
+                "unspsc": "",
+                "limit": 20,
+                "offset": 0,
+            },
+        )
+        self.assertEqual(self.fake_research.calls, [("search_paa", payload["params"])])
+
+    def test_paa_forwards_filters(self) -> None:
+        code, out = self.run_cli(
+            "paa",
+            "--text",
+            "salud",
+            "--entity",
+            "Alcaldía de Cali",
+            "--nit",
+            "890399011",
+            "--year",
+            "2026",
+            "--unspsc",
+            "85100000",
+            "--limit",
+            "5",
+            "--offset",
+            "2",
+        )
+        self.assertEqual(code, 0)
+        params = json.loads(out)["params"]
+        self.assertEqual(params["entity"], "Alcaldía de Cali")
+        self.assertEqual(params["year"], 2026)
+        self.assertIsInstance(params["year"], int)
+        self.assertEqual(params["limit"], 5)
+        self.assertEqual(params["offset"], 2)
+
+    def test_paa_year_bounds_are_accepted(self) -> None:
+        for year in (PAA_YEAR_MIN, PAA_YEAR_MAX):
+            with self.subTest(year=year):
+                code, out = self.run_cli("paa", "--year", str(year))
+                self.assertEqual(code, 0)
+                params = json.loads(out)["params"]
+                self.assertEqual(params["year"], year)
+                self.assertIsInstance(params["year"], int)
+
+    def test_paa_invalid_year_is_usage_error(self) -> None:
+        for year in ("abc", "1900", "1999", "2101", "-1"):
+            with self.subTest(year=year):
+                code, out = self.run_cli("paa", "--year", year)
+                self.assertEqual(code, 2)
+                self.assertFalse(json.loads(out)["ok"])
+
+    def test_contract_history_default_limit(self) -> None:
+        code, out = self.run_cli("history", "CO1.PCCNTR.8720065")
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        self.assertEqual(payload["tool"], "get_contract_history")
+        self.assertEqual(
+            payload["params"],
+            {"contract_id": "CO1.PCCNTR.8720065", "limit": 10},
+        )
+
+    def test_contract_history_limit_cap(self) -> None:
+        code, out = self.run_cli(
+            "history", "CO1.PCCNTR.8720065", "--limit", "30"
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["params"]["limit"], 30)
+
+        code, out = self.run_cli(
+            "history", "CO1.PCCNTR.8720065", "--limit", "31"
+        )
+        self.assertEqual(code, 2)
+        self.assertFalse(json.loads(out)["ok"])
+
+    def test_contract_history_requires_contract_id(self) -> None:
+        code, out = self.run_cli("history")
+        self.assertEqual(code, 2)
+        self.assertFalse(json.loads(out)["ok"])
+
+    def test_contract_history_partial_failure_preserves_payload(self) -> None:
+        self.fake_research.get_contract_history = mock.Mock(
+            return_value=PARTIAL_HISTORY_PAYLOAD
+        )
+        code, out = self.run_cli("history", "CO1.PCCNTR.8720065")
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out), PARTIAL_HISTORY_PAYLOAD)
+
+    def test_paa_unavailable_research_is_internal_error(self) -> None:
+        with mock.patch.object(cli_mod, "_research", None):
+            with mock.patch.object(
+                cli_mod.importlib,
+                "import_module",
+                side_effect=ImportError("no research"),
+            ):
+                code, out = self.run_cli("paa", "--text", "salud")
+        self.assertEqual(code, 1)
+        payload = json.loads(out)
+        self.assertEqual(payload["error"]["type"], "internal")
+        self.assertIn("research", payload["error"]["message"])
+
+    def test_research_value_error_is_invalid(self) -> None:
+        self.fake_research.search_paa = mock.Mock(
+            side_effect=ValueError("bad year")
+        )
+        code, out = self.run_cli("paa", "--year", "2026")
+        self.assertEqual(code, 2)
+        payload = json.loads(out)
+        self.assertEqual(payload["error"]["type"], "invalid")
+        self.assertIn("bad year", payload["error"]["message"])
+
+    def test_research_upstream_error_is_reported(self) -> None:
+        self.fake_research.get_contract_history = mock.Mock(
+            side_effect=FakeSecopError("history source down")
+        )
+        code, out = self.run_cli("history", "CO1.PCCNTR.8720065")
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out)["error"]["type"], "upstream")
 
     def test_sources(self) -> None:
         code, out = self.run_cli("sources")
@@ -482,6 +804,162 @@ class ApiTests(FakeCoreMixin):
         self.assertEqual(payload["params"]["contract_id"], "C-1")
         self.assertEqual(payload["params"]["limit"], 4)
 
+    def test_processes_forward_extended_filters_as_strings(self) -> None:
+        status, _, payload = self.request_json(
+            "/processes?municipality=Santiago%20de%20Cali&unspsc=85100000"
+            "&modality=Licitaci%C3%B3n&status=En%20ejecuci%C3%B3n"
+            "&min_value=1.000.000&max_value=9.999.999&view=compact"
+        )
+        self.assertEqual(status, 200)
+        params = payload["params"]
+        self.assertEqual(params["municipality"], "Santiago de Cali")
+        self.assertEqual(params["unspsc"], "85100000")
+        self.assertEqual(params["modality"], "Licitación")
+        self.assertEqual(params["status"], "En ejecución")
+        self.assertEqual(params["min_value"], "1.000.000")
+        self.assertEqual(params["max_value"], "9.999.999")
+        self.assertEqual(params["view"], "compact")
+        for name in ("municipality", "unspsc", "modality", "status", "min_value", "max_value", "view"):
+            self.assertIsInstance(params[name], str)
+
+    def test_invalid_view_is_rejected(self) -> None:
+        for path in ("/processes?view=summary", "/contracts?view=summary"):
+            with self.subTest(path=path):
+                status, _, payload = self.request_json(path)
+                self.assertEqual(status, 400)
+                self.assertEqual(payload["error"]["type"], "invalid_query")
+
+    def test_contracts_forward_extended_filters(self) -> None:
+        status, _, payload = self.request_json(
+            "/contracts?department=Antioquia&municipality=Medell%C3%ADn"
+            "&unspsc=80111600&modality=Contrataci%C3%B3n%20directa"
+            "&status=Celebrado&min_value=500.000&max_value=5.000.000"
+            "&view=compact&limit=3"
+        )
+        self.assertEqual(status, 200)
+        params = payload["params"]
+        self.assertEqual(params["department"], "Antioquia")
+        self.assertEqual(params["municipality"], "Medellín")
+        self.assertEqual(params["unspsc"], "80111600")
+        self.assertEqual(params["min_value"], "500.000")
+        self.assertEqual(params["max_value"], "5.000.000")
+        self.assertEqual(params["view"], "compact")
+        self.assertEqual(params["limit"], 3)
+
+    def test_paa_defaults(self) -> None:
+        status, _, payload = self.request_json("/paa")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["tool"], "search_paa")
+        params = payload["params"]
+        self.assertIsNone(params["year"])
+        self.assertEqual(params["limit"], 20)
+        self.assertEqual(params["offset"], 0)
+        self.assertEqual(params["text"], "")
+
+    def test_paa_forwards_filters(self) -> None:
+        status, _, payload = self.request_json(
+            "/paa?text=salud&entity=Alcald%C3%ADa&nit=890399011"
+            "&year=2026&unspsc=85100000&limit=5&offset=2"
+        )
+        self.assertEqual(status, 200)
+        params = payload["params"]
+        self.assertEqual(params["text"], "salud")
+        self.assertEqual(params["entity"], "Alcaldía")
+        self.assertEqual(params["year"], 2026)
+        self.assertIsInstance(params["year"], int)
+        self.assertEqual(params["limit"], 5)
+        self.assertEqual(params["offset"], 2)
+
+    def test_paa_year_bounds_are_accepted(self) -> None:
+        for year in (PAA_YEAR_MIN, PAA_YEAR_MAX):
+            with self.subTest(year=year):
+                status, _, payload = self.request_json(f"/paa?year={year}")
+                self.assertEqual(status, 200)
+                self.assertEqual(payload["params"]["year"], year)
+
+    def test_paa_malformed_year_is_rejected(self) -> None:
+        for query in (
+            "year=abc",
+            "year=1900",
+            "year=1999",
+            "year=2101",
+            "year=-1",
+        ):
+            with self.subTest(query=query):
+                status, _, payload = self.request_json(f"/paa?{query}")
+                self.assertEqual(status, 400)
+                self.assertEqual(payload["error"]["type"], "invalid_query")
+
+    def test_paa_limit_above_max_is_rejected(self) -> None:
+        status, _, payload = self.request_json("/paa?limit=101")
+        self.assertEqual(status, 400)
+        self.assertEqual(payload["error"]["type"], "invalid_query")
+
+    def test_paa_unknown_parameter_is_rejected(self) -> None:
+        status, _, payload = self.request_json("/paa?url=http%3A%2F%2Fexample.invalid")
+        self.assertEqual(status, 400)
+        self.assertEqual(payload["error"]["type"], "invalid_query")
+
+    def test_contract_history_forwards(self) -> None:
+        status, _, payload = self.request_json(
+            "/contract-history?contract_id=CO1.PCCNTR.8720065&limit=5"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["tool"], "get_contract_history")
+        self.assertEqual(
+            payload["params"],
+            {"contract_id": "CO1.PCCNTR.8720065", "limit": 5},
+        )
+
+    def test_contract_history_default_limit(self) -> None:
+        status, _, payload = self.request_json(
+            "/contract-history?contract_id=CO1.PCCNTR.8720065"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["params"]["limit"], 10)
+
+    def test_contract_history_requires_contract_id(self) -> None:
+        status, _, payload = self.request_json("/contract-history")
+        self.assertEqual(status, 400)
+        self.assertEqual(payload["error"]["type"], "invalid_request")
+
+    def test_contract_history_limit_cap_is_enforced(self) -> None:
+        status, _, payload = self.request_json(
+            "/contract-history?contract_id=CO1.PCCNTR.8720065&limit=31"
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(payload["error"]["type"], "invalid_query")
+
+    def test_contract_history_unknown_parameter_is_rejected(self) -> None:
+        status, _, payload = self.request_json(
+            "/contract-history?contract_id=CO1.PCCNTR.8720065&url=x"
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(payload["error"]["type"], "invalid_query")
+
+    def test_contract_history_partial_failure_is_502_with_body(self) -> None:
+        self.fake_research.get_contract_history = mock.Mock(
+            return_value=PARTIAL_HISTORY_PAYLOAD
+        )
+        status, headers, payload = self.request_json(
+            "/contract-history?contract_id=CO1.PCCNTR.8720065&limit=5"
+        )
+        self.assertEqual(status, 502)
+        self.assertEqual(payload, PARTIAL_HISTORY_PAYLOAD)
+        self.assertIn("application/json", headers.get("content-type", ""))
+
+    def test_research_unavailable_is_upstream_error(self) -> None:
+        with mock.patch.object(cli_mod, "_research", None):
+            with mock.patch.object(
+                cli_mod.importlib,
+                "import_module",
+                side_effect=ImportError("no research"),
+            ):
+                status, _, payload = self.request_json("/paa?text=salud")
+        self.assertEqual(status, 502)
+        self.assertEqual(payload["error"]["type"], "upstream_error")
+        self.assertIn("research", payload["error"]["message"])
+
     def test_untrusted_host_is_rejected_before_core(self) -> None:
         status, _, payload = self.request_json(
             "/sources", host=f"evil.example:{self.port}"
@@ -554,12 +1032,69 @@ class ApiTests(FakeCoreMixin):
             "/processes",
             "/process",
             "/contracts",
+            "/paa",
+            "/contract-history",
             "/openapi.json",
         ):
             self.assertIn(path, payload["paths"])
         self.assertIn("Error", payload["components"]["schemas"])
         self.assertIn(str(self.port), payload["servers"][0]["url"])
         self.assertNotIn("access-control-allow-origin", headers)
+
+    def test_openapi_describes_new_filters_and_research_paths(self) -> None:
+        _, _, payload = self.request_json("/openapi.json")
+        self.assertEqual(payload["info"]["version"], "0.2.0")
+
+        def param_names(path: str) -> set[str]:
+            params = payload["paths"][path]["get"]["parameters"]
+            return {param["name"] for param in params}
+
+        expected_new = {
+            "municipality",
+            "unspsc",
+            "modality",
+            "status",
+            "min_value",
+            "max_value",
+            "view",
+        }
+        self.assertTrue(expected_new <= param_names("/processes"))
+        self.assertTrue(expected_new | {"department"} <= param_names("/contracts"))
+        self.assertEqual(
+            param_names("/paa"),
+            {"text", "entity", "nit", "year", "unspsc", "limit", "offset"},
+        )
+        self.assertEqual(
+            param_names("/contract-history"), {"contract_id", "limit"}
+        )
+
+        history_params = {
+            param["name"]: param
+            for param in payload["paths"]["/contract-history"]["get"]["parameters"]
+        }
+        self.assertTrue(history_params["contract_id"]["required"])
+        self.assertEqual(history_params["limit"]["schema"]["maximum"], 30)
+        self.assertEqual(history_params["limit"]["schema"]["default"], 10)
+
+        paa_params = {
+            param["name"]: param
+            for param in payload["paths"]["/paa"]["get"]["parameters"]
+        }
+        self.assertEqual(paa_params["limit"]["schema"]["maximum"], 100)
+        self.assertEqual(paa_params["offset"]["schema"]["maximum"], 1000000)
+        self.assertEqual(paa_params["year"]["schema"]["minimum"], PAA_YEAR_MIN)
+        self.assertEqual(paa_params["year"]["schema"]["maximum"], PAA_YEAR_MAX)
+
+        process_params = {
+            param["name"]: param
+            for param in payload["paths"]["/processes"]["get"]["parameters"]
+        }
+        self.assertEqual(process_params["min_value"]["schema"]["type"], "string")
+        self.assertEqual(process_params["max_value"]["schema"]["type"], "string")
+        self.assertEqual(process_params["view"]["schema"]["default"], "full")
+        self.assertEqual(
+            process_params["view"]["schema"]["enum"], ["compact", "full"]
+        )
 
     def test_method_not_allowed(self) -> None:
         status, headers, payload = self.request_json("/processes", method="POST")
@@ -645,19 +1180,26 @@ def _call_tool(server, name: str, arguments: dict):
 
 @unittest.skipUnless(_sdk_available(), "optional mcp SDK is not installed")
 class McpIntegrationTests(FakeCoreMixin):
-    def test_four_tools_are_registered(self) -> None:
+    def test_six_tools_are_registered(self) -> None:
         server = mcp_mod.build_server()
         tools = asyncio.run(server.list_tools())
         names = {tool.name for tool in tools}
         self.assertEqual(
             names,
-            {"search_processes", "get_process", "search_contracts", "sources"},
+            {
+                "search_processes",
+                "get_process",
+                "search_contracts",
+                "search_paa",
+                "get_contract_history",
+                "sources",
+            },
         )
 
     def test_tools_declare_read_only_annotations(self) -> None:
         server = mcp_mod.build_server()
         tools = asyncio.run(server.list_tools())
-        self.assertEqual(len(tools), 4)
+        self.assertEqual(len(tools), 6)
         for tool in tools:
             with self.subTest(tool=tool.name):
                 annotations = tool.annotations
@@ -667,6 +1209,31 @@ class McpIntegrationTests(FakeCoreMixin):
                 self.assertTrue(annotations.idempotentHint)
                 self.assertTrue(annotations.openWorldHint)
 
+    def test_search_tools_expose_new_filter_schema(self) -> None:
+        server = mcp_mod.build_server()
+        tools = {tool.name: tool for tool in asyncio.run(server.list_tools())}
+        process_fields = set(tools["search_processes"].inputSchema["properties"])
+        contract_fields = set(tools["search_contracts"].inputSchema["properties"])
+        expected = {
+            "municipality",
+            "unspsc",
+            "modality",
+            "status",
+            "min_value",
+            "max_value",
+            "view",
+        }
+        self.assertTrue(expected <= process_fields)
+        self.assertTrue(expected | {"department"} <= contract_fields)
+        self.assertEqual(
+            set(tools["search_paa"].inputSchema["properties"]),
+            {"text", "entity", "nit", "year", "unspsc", "limit", "offset"},
+        )
+        self.assertEqual(
+            set(tools["get_contract_history"].inputSchema["properties"]),
+            {"contract_id", "limit"},
+        )
+
     def test_search_processes_tool_calls_core(self) -> None:
         server = mcp_mod.build_server()
         payload = _call_tool(
@@ -675,6 +1242,75 @@ class McpIntegrationTests(FakeCoreMixin):
         self.assertEqual(payload["tool"], "search_processes")
         self.assertEqual(payload["params"]["text"], "hospital")
         self.assertEqual(payload["params"]["limit"], 3)
+        self.assertEqual(payload["params"]["view"], "full")
+
+    def test_search_processes_tool_forwards_extended_filters(self) -> None:
+        server = mcp_mod.build_server()
+        payload = _call_tool(
+            server,
+            "search_processes",
+            {
+                "municipality": "Cali",
+                "unspsc": "85100000",
+                "modality": "Licitación",
+                "status": "En ejecución",
+                "min_value": "1.000.000",
+                "max_value": "9.999.999",
+                "view": "compact",
+            },
+        )
+        params = payload["params"]
+        self.assertEqual(params["municipality"], "Cali")
+        self.assertEqual(params["min_value"], "1.000.000")
+        self.assertEqual(params["max_value"], "9.999.999")
+        self.assertEqual(params["view"], "compact")
+
+    def test_search_contracts_tool_forwards_department_and_filters(self) -> None:
+        server = mcp_mod.build_server()
+        payload = _call_tool(
+            server,
+            "search_contracts",
+            {"department": "Antioquia", "status": "Celebrado"},
+        )
+        params = payload["params"]
+        self.assertEqual(params["department"], "Antioquia")
+        self.assertEqual(params["status"], "Celebrado")
+        self.assertEqual(params["view"], "full")
+
+    def test_search_paa_tool_calls_research(self) -> None:
+        server = mcp_mod.build_server()
+        payload = _call_tool(
+            server,
+            "search_paa",
+            {"text": "salud", "year": 2026, "limit": 4},
+        )
+        self.assertEqual(payload["tool"], "search_paa")
+        self.assertEqual(payload["params"]["text"], "salud")
+        self.assertEqual(payload["params"]["year"], 2026)
+        self.assertEqual(payload["params"]["limit"], 4)
+
+    def test_contract_history_tool_calls_research(self) -> None:
+        server = mcp_mod.build_server()
+        payload = _call_tool(
+            server,
+            "get_contract_history",
+            {"contract_id": "CO1.PCCNTR.8720065", "limit": 5},
+        )
+        self.assertEqual(payload["tool"], "get_contract_history")
+        self.assertEqual(payload["params"]["contract_id"], "CO1.PCCNTR.8720065")
+        self.assertEqual(payload["params"]["limit"], 5)
+
+    def test_contract_history_tool_preserves_partial_failure_payload(self) -> None:
+        server = mcp_mod.build_server()
+        self.fake_research.get_contract_history = mock.Mock(
+            return_value=PARTIAL_HISTORY_PAYLOAD
+        )
+        payload = _call_tool(
+            server,
+            "get_contract_history",
+            {"contract_id": "CO1.PCCNTR.8720065", "limit": 5},
+        )
+        self.assertEqual(payload, PARTIAL_HISTORY_PAYLOAD)
 
     def test_sources_tool_calls_core(self) -> None:
         server = mcp_mod.build_server()

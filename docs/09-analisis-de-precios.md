@@ -30,12 +30,12 @@ Nunca sumes estos campos entre sí sin entender qué representa cada uno. Antes 
 
 ## Ejemplo de matriz
 
-| Proceso | UNSPSC | Entidad | Depto | Fecha | Base | Adjudicado | Contrato | Modificación reportada | Total | Fuente |
+| Proceso | UNSPSC | Entidad | Depto | Fecha | Base | Adjudicado | Contrato | Modificación reportada | Total verificado en documento | Fuente |
 |---|---|---|---|---|---:|---:|---:|---:|---:|---|
-| CO1.REQ.0000001 | V1.72102100 | ENTIDAD EJEMPLO | Bogotá | 2026-01-15 | 100.000.000 | 95.000.000 | 95.000.000 | 0 | 95.000.000 | p6dx/jbjy |
-| CO1.REQ.0000002 | V1.72102100 | ENTIDAD EJEMPLO 2 | Bogotá | 2025-11-02 | 120.000.000 | 118.000.000 | 118.000.000 | 5.000.000 | 123.000.000 | p6dx/jbjy/u8cx |
+| CO1.REQ.0000001 | V1.72102100 | ENTIDAD EJEMPLO | Bogotá | 2026-01-15 | 100.000.000 | 95.000.000 | 95.000.000 | — | Pendiente | p6dx/jbjy |
+| CO1.REQ.0000002 | V1.72102100 | ENTIDAD EJEMPLO 2 | Bogotá | 2025-11-02 | 120.000.000 | 118.000.000 | 118.000.000 | 5.000.000 | Pendiente | p6dx/jbjy/u8cx |
 
-Los valores son ficticios. No los uses como referencia de mercado. “Modificación reportada” no equivale a “adición”: confirma el concepto y si el valor contractual ya la incluye.
+Los valores son ficticios. No los uses como referencia de mercado. “Modificación reportada” no equivale a “adición”: confirma el concepto y si el valor contractual ya la incluye. El total verificado requiere evidencia documental independiente; no se calcula sumando esas columnas.
 
 ## Indicadores útiles
 

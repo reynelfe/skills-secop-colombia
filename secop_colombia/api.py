@@ -39,16 +39,24 @@ __all__ = [
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
-API_VERSION = "0.1.0"
+API_VERSION = "0.2.0"
 MAX_LIMIT = 100
 MAX_DETAIL_LIMIT = 200
 MAX_OFFSET = 1_000_000
+MAX_HISTORY_LIMIT = 30
 
 _SEARCH_PARAMS = (
     "text",
     "entity",
     "nit",
     "department",
+    "municipality",
+    "unspsc",
+    "modality",
+    "status",
+    "min_value",
+    "max_value",
+    "view",
     "since",
     "until",
     "limit",
@@ -60,9 +68,20 @@ _CONTRACT_PARAMS = (
     "contract_id",
     "entity",
     "nit",
+    "department",
+    "municipality",
+    "unspsc",
+    "modality",
+    "status",
+    "min_value",
+    "max_value",
+    "view",
     "limit",
     "offset",
 )
+_PAA_PARAMS = ("text", "entity", "nit", "year", "unspsc", "limit", "offset")
+_HISTORY_PARAMS = ("contract_id", "limit")
+VIEW_VALUES = ("compact", "full")
 
 
 class _BadRequest(ValueError):
@@ -83,6 +102,18 @@ class _Forbidden(Exception):
 
 def _error(kind: str, message: str) -> dict[str, Any]:
     return {"ok": False, "error": {"type": kind, "message": message}}
+
+
+def _research_upstream_error(exc: BaseException, research: Any) -> bool:
+    """True when ``exc`` is the research module's or the core's SecopError."""
+
+    if _cli.is_secop_error(exc, research):
+        return True
+    try:
+        core = _cli.get_core()
+    except Exception:
+        return False
+    return _cli.is_secop_error(exc, core)
 
 
 def _parse_query(query: str) -> dict[str, str]:
@@ -118,6 +149,34 @@ def _int_param(
 ) -> int:
     if name not in params:
         return default
+    raw = params[name]
+    if re.fullmatch(r"[0-9]+", raw or "") is None:
+        raise _BadRequest(
+            "invalid_query", f"'{name}' must be a non-negative integer"
+        )
+    value = int(raw, 10)
+    if not minimum <= value <= maximum:
+        raise _BadRequest(
+            "invalid_query", f"'{name}' must be between {minimum} and {maximum}"
+        )
+    return value
+
+
+def _view_param(params: Mapping[str, str]) -> str:
+    value = params.get("view", "full")
+    if value not in VIEW_VALUES:
+        raise _BadRequest(
+            "invalid_query",
+            f"'view' must be one of: {', '.join(VIEW_VALUES)}",
+        )
+    return value
+
+
+def _optional_int_param(
+    params: Mapping[str, str], name: str, minimum: int, maximum: int
+) -> int | None:
+    if name not in params or params[name] == "":
+        return None
     raw = params[name]
     if re.fullmatch(r"[0-9]+", raw or "") is None:
         raise _BadRequest(
@@ -232,6 +291,10 @@ def build_openapi(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> dict[st
             {"name": "system", "description": "Liveness and discovery."},
             {"name": "processes", "description": "Procurement processes."},
             {"name": "contracts", "description": "Awarded contracts."},
+            {
+                "name": "research",
+                "description": "Annual procurement plans and contract history.",
+            },
         ],
         "paths": {
             "/health": {
@@ -264,6 +327,24 @@ def build_openapi(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> dict[st
                         parameter("entity", "Contracting entity name."),
                         parameter("nit", "Contracting entity NIT."),
                         parameter("department", "Department name."),
+                        parameter("municipality", "Municipality name."),
+                        parameter("unspsc", "UNSPSC category code."),
+                        parameter("modality", "Selection modality."),
+                        parameter("status", "Process status."),
+                        parameter(
+                            "min_value",
+                            "Minimum contract value in COP; parsed by the core.",
+                        ),
+                        parameter(
+                            "max_value",
+                            "Maximum contract value in COP; parsed by the core.",
+                        ),
+                        parameter(
+                            "view",
+                            "Result detail view (default full).",
+                            enum=list(VIEW_VALUES),
+                            default="full",
+                        ),
                         parameter("since", "Start date in ISO format (YYYY-MM-DD)."),
                         parameter("until", "End date in ISO format (YYYY-MM-DD)."),
                         parameter(
@@ -326,6 +407,25 @@ def build_openapi(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> dict[st
                         parameter("contract_id", "Contract identifier."),
                         parameter("entity", "Contracting entity name."),
                         parameter("nit", "Contracting entity NIT."),
+                        parameter("department", "Department name."),
+                        parameter("municipality", "Municipality name."),
+                        parameter("unspsc", "UNSPSC category code."),
+                        parameter("modality", "Selection modality."),
+                        parameter("status", "Contract status."),
+                        parameter(
+                            "min_value",
+                            "Minimum contract value in COP; parsed by the core.",
+                        ),
+                        parameter(
+                            "max_value",
+                            "Maximum contract value in COP; parsed by the core.",
+                        ),
+                        parameter(
+                            "view",
+                            "Result detail view (default full).",
+                            enum=list(VIEW_VALUES),
+                            default="full",
+                        ),
                         parameter(
                             "limit",
                             "Maximum number of results (default 20).",
@@ -345,6 +445,73 @@ def build_openapi(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> dict[st
                     ],
                     "responses": {
                         "200": ok("Matching contracts."),
+                        **common_errors,
+                    },
+                }
+            },
+            "/paa": {
+                "get": {
+                    "tags": ["research"],
+                    "operationId": "search_paa",
+                    "summary": "Search the annual procurement plan (PAA)",
+                    "parameters": [
+                        parameter("text", "Free-text query."),
+                        parameter("entity", "Contracting entity name."),
+                        parameter("nit", "Contracting entity NIT."),
+                        parameter(
+                            "year",
+                            "Plan year, 2000-2100 (optional).",
+                            schema_type="integer",
+                            minimum=2000,
+                            maximum=2100,
+                            nullable=True,
+                        ),
+                        parameter("unspsc", "UNSPSC category code."),
+                        parameter(
+                            "limit",
+                            "Maximum number of results (default 20).",
+                            schema_type="integer",
+                            minimum=1,
+                            maximum=MAX_LIMIT,
+                            default=20,
+                        ),
+                        parameter(
+                            "offset",
+                            "Number of results to skip (default 0).",
+                            schema_type="integer",
+                            minimum=0,
+                            maximum=MAX_OFFSET,
+                            default=0,
+                        ),
+                    ],
+                    "responses": {
+                        "200": ok("Matching annual procurement plan rows."),
+                        **common_errors,
+                    },
+                }
+            },
+            "/contract-history": {
+                "get": {
+                    "tags": ["research"],
+                    "operationId": "get_contract_history",
+                    "summary": "Fetch the history trail of one contract",
+                    "parameters": [
+                        parameter(
+                            "contract_id",
+                            "SECOP contract identifier.",
+                            required=True,
+                        ),
+                        parameter(
+                            "limit",
+                            "Maximum history rows (default 10).",
+                            schema_type="integer",
+                            minimum=1,
+                            maximum=MAX_HISTORY_LIMIT,
+                            default=10,
+                        ),
+                    ],
+                    "responses": {
+                        "200": ok("Contract history rows."),
                         **common_errors,
                     },
                 }
@@ -386,7 +553,7 @@ class SecopRequestHandler(BaseHTTPRequestHandler):
     """GET-only JSON handler for the local SECOP API."""
 
     protocol_version = "HTTP/1.1"
-    server_version = "secop-api/0.1"
+    server_version = "secop-api/0.2"
     sys_version = ""
 
     # -- plumbing ---------------------------------------------------------
@@ -554,6 +721,10 @@ class SecopRequestHandler(BaseHTTPRequestHandler):
                 self._get_process(params)
             elif parts.path == "/contracts":
                 self._search_contracts(params)
+            elif parts.path == "/paa":
+                self._search_paa(params)
+            elif parts.path == "/contract-history":
+                self._get_contract_history(params)
             elif parts.path == "/openapi.json":
                 _reject_unknown(params, ())
                 host, port = self.server.server_address[:2]
@@ -600,6 +771,13 @@ class SecopRequestHandler(BaseHTTPRequestHandler):
                 "entity": params.get("entity", ""),
                 "nit": params.get("nit", ""),
                 "department": params.get("department", ""),
+                "municipality": params.get("municipality", ""),
+                "unspsc": params.get("unspsc", ""),
+                "modality": params.get("modality", ""),
+                "status": params.get("status", ""),
+                "min_value": params.get("min_value", ""),
+                "max_value": params.get("max_value", ""),
+                "view": _view_param(params),
                 "since": params.get("since", ""),
                 "until": params.get("until", ""),
                 "limit": _int_param(params, "limit", 20, 1, MAX_LIMIT),
@@ -630,9 +808,51 @@ class SecopRequestHandler(BaseHTTPRequestHandler):
                 "contract_id": params.get("contract_id", ""),
                 "entity": params.get("entity", ""),
                 "nit": params.get("nit", ""),
+                "department": params.get("department", ""),
+                "municipality": params.get("municipality", ""),
+                "unspsc": params.get("unspsc", ""),
+                "modality": params.get("modality", ""),
+                "status": params.get("status", ""),
+                "min_value": params.get("min_value", ""),
+                "max_value": params.get("max_value", ""),
+                "view": _view_param(params),
                 "limit": _int_param(params, "limit", 20, 1, MAX_LIMIT),
                 "offset": _int_param(params, "offset", 0, 0, MAX_OFFSET),
             },
+        )
+
+    def _search_paa(self, params: Mapping[str, str]) -> None:
+        _reject_unknown(params, _PAA_PARAMS)
+        self._send_research(
+            "search_paa",
+            {
+                "text": params.get("text", ""),
+                "entity": params.get("entity", ""),
+                "nit": params.get("nit", ""),
+                "year": _optional_int_param(params, "year", 2000, 2100),
+                "unspsc": params.get("unspsc", ""),
+                "limit": _int_param(params, "limit", 20, 1, MAX_LIMIT),
+                "offset": _int_param(params, "offset", 0, 0, MAX_OFFSET),
+            },
+        )
+
+    def _get_contract_history(self, params: Mapping[str, str]) -> None:
+        _reject_unknown(params, _HISTORY_PARAMS)
+        contract_id = params.get("contract_id", "").strip()
+        if not contract_id:
+            raise _BadRequest("invalid_request", "'contract_id' is required")
+        self._send_research(
+            "get_contract_history",
+            {
+                "contract_id": contract_id,
+                "limit": _int_param(
+                    params, "limit", 10, 1, MAX_HISTORY_LIMIT
+                ),
+            },
+            # A partial history payload (base source failed, complementary
+            # sources still returned) is an upstream degradation, not a
+            # client error; keep the body and report it as 502.
+            partial_status=502,
         )
 
     def _send_core(self, function: str, kwargs: Mapping[str, Any]) -> None:
@@ -652,6 +872,36 @@ class SecopRequestHandler(BaseHTTPRequestHandler):
 
         if not isinstance(result, dict):
             result = {"data": result}
+        self._send_json(200, result)
+
+    def _send_research(
+        self,
+        function: str,
+        kwargs: Mapping[str, Any],
+        *,
+        partial_status: int | None = None,
+    ) -> None:
+        try:
+            research = _cli.get_research()
+        except Exception as exc:
+            raise _UpstreamError(f"research unavailable: {exc}") from exc
+
+        try:
+            result = getattr(research, function)(**kwargs)
+        except ValueError as exc:
+            raise _BadRequest("invalid_request", str(exc)) from exc
+        except Exception as exc:
+            if _research_upstream_error(exc, research):
+                raise _UpstreamError(str(exc)) from exc
+            raise
+
+        if not isinstance(result, dict):
+            result = {"data": result}
+        if partial_status is not None and result.get("ok") is False:
+            # Preserve the complementary sources and the original error body
+            # instead of replacing it with the API's own error envelope.
+            self._send_json(partial_status, result)
+            return
         self._send_json(200, result)
 
 

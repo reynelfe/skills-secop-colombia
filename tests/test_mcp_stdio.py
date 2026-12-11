@@ -32,8 +32,18 @@ class McpTransportTest(unittest.TestCase):
                     catalog = await session.list_tools()
                     self.assertSetEqual(
                         {tool.name for tool in catalog.tools},
-                        {"search_processes", "get_process", "search_contracts", "sources"},
+                        {
+                            "search_processes",
+                            "get_process",
+                            "search_contracts",
+                            "search_paa",
+                            "get_contract_history",
+                            "sources",
+                        },
                     )
+                    for tool in catalog.tools:
+                        self.assertIsNotNone(tool.annotations)
+                        self.assertTrue(tool.annotations.readOnlyHint)
                     result = await session.call_tool("sources", {})
                     self.assertFalse(result.isError)
                     self.assertIn("p6dx-8zbt", result.model_dump_json())

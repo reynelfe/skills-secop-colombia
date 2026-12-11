@@ -1,5 +1,12 @@
 # Cambios
 
+## 0.2.0
+
+- Radar del Plan Anual de Adquisiciones de SECOP II, con filtros por vigencia, entidad y UNSPSC.
+- Filtros estructurados y vista compacta en procesos y contratos. Se conserva la vista completa por defecto.
+- Historial de contratos por `CO1.PCCNTR`, con estado por fuente, montos separados y metadatos de adjuntos del índice 2026.
+- Acceso a las mejoras desde la CLI, la API local y el MCP.
+
 ## 0.1.0 — 2026-12-10
 
 - Búsqueda de procesos y contratos de SECOP II en Datos Abiertos Colombia, con filtros, paginación y procedencia.

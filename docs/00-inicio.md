@@ -30,6 +30,7 @@ No es un bot de licitaciones, no presenta ofertas, no evade CAPTCHA y no reempla
 4. Abre el proceso en el portal y verifica fase, cronograma, adendas y documentos.
 5. Llena `templates/ficha-proceso.md` y registra cada dato en `templates/registro-evidencias.csv`.
 6. Si el objetivo es postular, pasa a `docs/05-elegibilidad.md` y a la skill `secop-postulacion`.
+7. Si aún no hay convocatoria, revisa el [radar del PAA](13-radar-e-historial.md). Si ya hay contrato, usa el historial por `CO1.PCCNTR` y conserva el estado de cada fuente.
 
 ## Reglas de la casa
 
@@ -63,4 +64,5 @@ Los datasets de SECOP son publicados por la Agencia Nacional de Contratación P�
 - Fuentes y campos: `docs/03-fuentes-oficiales.md`
 - Ciclo de vida y adendas: `docs/02-ciclo-de-vida.md`
 - Consultas: `docs/04-api-socrata.md`
+- Radar e historial: `docs/13-radar-e-historial.md`
 - Límites y fallos: `docs/07-fallos-y-limites.md`
