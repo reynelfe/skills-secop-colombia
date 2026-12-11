@@ -33,19 +33,22 @@ Skill de **solo lectura** para investigar contratación pública colombiana. Pro
 ## Flujo
 
 1. **Delimita** la pregunta: entidad/NIT, proceso, UNSPSC, periodo, región y decisión que se busca.
-2. **Inventario de fuentes.** `secop sources` lista el catálogo (offline; no prueba red). Para datos usa `secop search`, `secop process`, `secop contracts` o la API Socrata.
+2. **Inventario de fuentes.** `secop sources` lista el catálogo (offline; no prueba red). Usa PAA para planeación, SECOP II Procesos para convocatorias y Contratos/Modificaciones para ejecución contractual. No confundas planeación con plazo de oferta.
 3. **Recupera** con filtros acotados:
    - `secop search --nit 900000000 --limit 20`
    - `secop search --text "servicio" --since 2025-01-01 --until 2025-12-31`
+   - `secop search --municipality Bucaramanga --unspsc 85171500 --view compact`
+   - `secop paa --nit 890201222 --year 2026 --unspsc 85171500`
    - `secop process REFERENCIA --nit 900000000`
    - `secop contracts --nit 900000000 --limit 20`
+   - `secop history CO1.PCCNTR.8720065 --limit 5`
    - Si el CLI no está: `docs/04-api-socrata.md`.
 4. **Ancla identidad**:
    - proceso: `id_del_proceso` (`CO1.REQ`) + `urlproceso` (`CO1.NTC`);
    - contrato: `id_contrato` (`CO1.PCCNTR`);
    - negocio: `p6dx.id_del_portafolio` ↔ `jbjy.proceso_de_compra` (`CO1.BDOS`).
 5. **Verifica en el portal** el expediente, cronograma, adendas y documentos. Si el acceso automatizado falla, registra el fallo y pide revisión humana.
-6. **Cuantifica** competencia y precios con comparables; declara moneda, unidad y tamaño de muestra.
+6. **Cuantifica** competencia y precios con comparables; declara moneda, unidad y tamaño de muestra. En el historial separa fuente sin coincidencias de fuente que falló y no sumes los valores de versiones o modificaciones.
 7. **Registra evidencia** en `templates/registro-evidencias.csv` y llena `templates/ficha-proceso.md`.
 8. **Entrega** un informe corto con hallazgos, límites y siguiente paso. Si el objetivo es postular, pasa a la skill `secop-postulacion`.
 
@@ -70,6 +73,7 @@ Skill de **solo lectura** para investigar contratación pública colombiana. Pro
 
 - `references/fuentes.md`: datasets, campos, prefijos y trampas.
 - `references/evidencia.md`: anclajes, confianza y citas.
+- `docs/13-radar-e-historial.md`: radar PAA, consulta compacta y lectura del historial por ID.
 - `docs/01-secop-i-vs-ii.md`, `docs/02-ciclo-de-vida.md`, `docs/03-fuentes-oficiales.md`, `docs/04-api-socrata.md`, `docs/06-triangulacion-evidencia.md`, `docs/07-fallos-y-limites.md`, `docs/09-analisis-de-precios.md`.
 
 ## Interoperabilidad

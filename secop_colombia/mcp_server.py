@@ -1,10 +1,12 @@
 """Optional MCP (Model Context Protocol) server for SECOP Colombia.
 
-The server exposes four read-only tools over stdio:
+The server exposes six read-only tools over stdio:
 
 * ``search_processes``
 * ``get_process``
 * ``search_contracts``
+* ``search_paa``
+* ``get_contract_history``
 * ``sources``
 
 It deliberately imports the official SDK lazily so the rest of the package works
@@ -28,21 +30,32 @@ _TOOL_NAMES = (
     "search_processes",
     "get_process",
     "search_contracts",
+    "search_paa",
+    "get_contract_history",
     "sources",
 )
 
 _INSTRUCTIONS = (
     "Read-only research tools for Colombian public procurement (SECOP). "
-    "Use these tools to search processes and contracts and to discover source "
-    "metadata. Do not use them to submit bids or write to SECOP. Results can "
-    "lag behind the official SECOP portal; confirm critical dates and "
-    "requirements in the official expediente before acting."
+    "Use these tools to search processes, contracts and annual procurement "
+    "plans, to inspect a contract's history, and to discover source metadata. "
+    "Do not use them to submit bids or write to SECOP. Results can lag behind "
+    "the official SECOP portal; confirm critical dates and requirements in the "
+    "official expediente before acting."
 )
 
 
 def _invoke(function: str, **kwargs: Any) -> dict[str, Any]:
     core = _cli.get_core()
     result = getattr(core, function)(**kwargs)
+    if isinstance(result, dict):
+        return result
+    return {"data": result}
+
+
+def _invoke_research(function: str, **kwargs: Any) -> dict[str, Any]:
+    research = _cli.get_research()
+    result = getattr(research, function)(**kwargs)
     if isinstance(result, dict):
         return result
     return {"data": result}
@@ -57,6 +70,13 @@ def search_processes(
     entity: str = "",
     nit: str = "",
     department: str = "",
+    municipality: str = "",
+    unspsc: str = "",
+    modality: str = "",
+    status: str = "",
+    min_value: str = "",
+    max_value: str = "",
+    view: str = "full",
     since: str = "",
     until: str = "",
     limit: int = 20,
@@ -70,6 +90,13 @@ def search_processes(
         entity=entity,
         nit=nit,
         department=department,
+        municipality=municipality,
+        unspsc=unspsc,
+        modality=modality,
+        status=status,
+        min_value=min_value,
+        max_value=max_value,
+        view=view,
         since=since,
         until=until,
         limit=limit,
@@ -88,6 +115,14 @@ def search_contracts(
     contract_id: str = "",
     entity: str = "",
     nit: str = "",
+    department: str = "",
+    municipality: str = "",
+    unspsc: str = "",
+    modality: str = "",
+    status: str = "",
+    min_value: str = "",
+    max_value: str = "",
+    view: str = "full",
     limit: int = 20,
     offset: int = 0,
 ) -> dict[str, Any]:
@@ -99,8 +134,47 @@ def search_contracts(
         contract_id=contract_id,
         entity=entity,
         nit=nit,
+        department=department,
+        municipality=municipality,
+        unspsc=unspsc,
+        modality=modality,
+        status=status,
+        min_value=min_value,
+        max_value=max_value,
+        view=view,
         limit=limit,
         offset=offset,
+    )
+
+
+def search_paa(
+    text: str = "",
+    entity: str = "",
+    nit: str = "",
+    year: int | None = None,
+    unspsc: str = "",
+    limit: int = 20,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """Search the SECOP annual procurement plan (PAA) with public filters."""
+
+    return _invoke_research(
+        "search_paa",
+        text=text,
+        entity=entity,
+        nit=nit,
+        year=year,
+        unspsc=unspsc,
+        limit=limit,
+        offset=offset,
+    )
+
+
+def get_contract_history(contract_id: str, limit: int = 10) -> dict[str, Any]:
+    """Fetch the amendment/history trail for a single SECOP contract."""
+
+    return _invoke_research(
+        "get_contract_history", contract_id=contract_id, limit=limit
     )
 
 
@@ -135,7 +209,7 @@ def _tool_annotations() -> Any:
 
 
 def build_server() -> Any:
-    """Build a FastMCP server with the four SECOP tools registered."""
+    """Build a FastMCP server with the six SECOP tools registered."""
 
     FastMCP = _require_sdk()
     annotations = _tool_annotations()
@@ -155,6 +229,16 @@ def build_server() -> Any:
         description=search_contracts.__doc__,
         annotations=annotations,
     )(search_contracts)
+    server.tool(
+        name="search_paa",
+        description=search_paa.__doc__,
+        annotations=annotations,
+    )(search_paa)
+    server.tool(
+        name="get_contract_history",
+        description=get_contract_history.__doc__,
+        annotations=annotations,
+    )(get_contract_history)
     server.tool(
         name="sources",
         description=sources.__doc__,

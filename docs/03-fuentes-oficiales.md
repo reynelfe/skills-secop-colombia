@@ -35,6 +35,10 @@ Metadatos y esquema: `https://www.datos.gov.co/api/views/<ID>.json`.
 
 ## Portal y guías oficiales
 
+Para el radar de planeación, usa [SECOP II – Plan Anual de Adquisiciones Detalle (`9sue-ezhx`)](https://www.datos.gov.co/d/9sue-ezhx). El [encabezado del PAA (`b6m4-qgqv`)](https://www.datos.gov.co/d/b6m4-qgqv) contiene datos generales del plan, no el listado de compras. El radar consulta los ítems y sus versiones; no infiere que estén abiertos a ofertas. Consulta [la guía del radar e historial](13-radar-e-historial.md).
+
+Fuentes complementarias: [Ejecución (`mfmm-jqmq`)](https://www.datos.gov.co/d/mfmm-jqmq), [Facturas (`ibyt-yi2f`)](https://www.datos.gov.co/d/ibyt-yi2f) e [índice de archivos 2026 (`dmgg-8hin`)](https://www.datos.gov.co/d/dmgg-8hin). El índice de archivos no es un inventario exhaustivo del expediente y no reemplaza la revisión documental.
+
 | Recurso | Enlace |
 |---|---|
 | SECOP II (qué es y accesos) | <https://www.colombiacompra.gov.co/secop/secop-ii> |

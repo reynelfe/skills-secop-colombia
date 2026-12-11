@@ -24,6 +24,7 @@ returns ``ok=True`` with ``count=0`` and an explanatory note.
 from __future__ import annotations
 
 import datetime as _dt
+import decimal
 import http.client
 import json
 import os
@@ -193,6 +194,54 @@ _CONTRACT_FIELDS: tuple[str, ...] = (
     "codigo_entidad",
 )
 
+# Compact projections keep the public identifiers, phase/status, amount and
+# critical timestamp fields needed to triage a row and follow its official
+# link. They deliberately omit long descriptions and non-essential columns.
+# ``urlproceso`` is appended to the upstream ``$select`` separately so that a
+# rejected URL can never be echoed back by the normaliser.
+_PROCESS_COMPACT_FIELDS: tuple[str, ...] = (
+    "id_del_proceso",
+    "id_del_portafolio",
+    "referencia_del_proceso",
+    "nombre_del_procedimiento",
+    "entidad",
+    "nit_entidad",
+    "departamento_entidad",
+    "ciudad_entidad",
+    "fase",
+    "estado_del_procedimiento",
+    "estado_resumen",
+    "modalidad_de_contratacion",
+    "codigo_principal_de_categoria",
+    "adjudicado",
+    "precio_base",
+    "valor_total_adjudicacion",
+    "fecha_de_publicacion_del",
+    "fecha_de_ultima_publicaci",
+    "fecha_de_recepcion_de",
+    "fecha_de_apertura_efectiva",
+    "fecha_adjudicacion",
+)
+
+_CONTRACT_COMPACT_FIELDS: tuple[str, ...] = (
+    "id_contrato",
+    "proceso_de_compra",
+    "referencia_del_contrato",
+    "nombre_entidad",
+    "nit_entidad",
+    "departamento",
+    "ciudad",
+    "estado_contrato",
+    "modalidad_de_contratacion",
+    "tipo_de_contrato",
+    "codigo_de_categoria_principal",
+    "valor_del_contrato",
+    "fecha_de_firma",
+    "fecha_de_inicio_del_contrato",
+    "fecha_de_fin_del_contrato",
+    "ultima_actualizacion",
+)
+
 # ---------------------------------------------------------------------------
 # Exceptions
 # ---------------------------------------------------------------------------
@@ -243,6 +292,17 @@ _NTC_RE = re.compile(r"^CO1\.NTC\.\d+$")
 _BDOS_RE = re.compile(r"^CO1\.BDOS\.\d+$")
 _PCCNTR_RE = re.compile(r"^CO1\.PCCNTR\.\d+$")
 
+# Reported numeric values are accepted only as plain non-negative ASCII
+# decimal strings. Thousand separators, exponent notation, signs, non-ASCII
+# digits and any other SoQL syntax are rejected before a numeric literal is
+# built.
+_MONEY_RE = re.compile(r"^[0-9]{1,18}(?:\.[0-9]{1,2})?$")
+# Stored UNSPSC principal codes use the ``V1.<8 ASCII digits>`` form. The V1.
+# prefix is optional in user input; the normalised value is always the 8
+# digits.
+_UNSPSC_RE = re.compile(r"^(?:V1\.)?([0-9]{8})$", re.IGNORECASE)
+_VIEWS = frozenset({"full", "compact"})
+
 
 def _require_int(name: str, value: Any, low: int, high: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
@@ -283,6 +343,61 @@ def _normalize_nit(value: Any) -> tuple[str, bool]:
             "such as 890201222 or 890201222-1"
         )
     return match.group(1), match.group(2) is not None
+
+
+def _normalize_view(value: Any) -> str:
+    view = _clean_text("view", value, max_len=16)
+    if view not in _VIEWS:
+        raise ValueError("view must be 'full' or 'compact'")
+    return view
+
+
+def _normalize_unspsc(value: Any) -> str | None:
+    """Return the canonical 8-digit UNSPSC principal code, if any."""
+    text = _clean_text("unspsc", value, max_len=20)
+    if not text:
+        return None
+    match = _UNSPSC_RE.fullmatch(text)
+    if not match:
+        raise ValueError(
+            "unspsc must be an 8-digit UNSPSC principal code, optionally "
+            "prefixed with V1. (for example 85171500 or V1.85171500)"
+        )
+    return match.group(1)
+
+
+def _normalize_amount(name: str, value: Any) -> str | None:
+    """Validate a reported numeric amount and return a canonical decimal string."""
+    text = _clean_text(name, value, max_len=24)
+    if not text:
+        return None
+    if not _MONEY_RE.fullmatch(text):
+        raise ValueError(
+            f"{name} must be a non-negative decimal amount without thousands "
+            "separators or exponent notation (for example 235000000 or "
+            "235000000.50)"
+        )
+    whole, separator, fraction = text.partition(".")
+    canonical = str(int(whole))
+    if separator:
+        canonical += f".{fraction}"
+    return canonical
+
+
+def _equivalence_clause(field: str, value: str) -> str:
+    """Build an exact-or-case-insensitive equality clause.
+
+    ``lower()`` provides case-insensitive equivalence. The explicit exact
+    comparison keeps accented values working even if the upstream engine's
+    ``lower()`` implementation differs for a given character.
+    """
+    quoted = _soql_str(value)
+    return f"({field} = {quoted} OR lower({field}) = lower({quoted}))"
+
+
+def _projection_select(fields: Iterable[str]) -> str:
+    """Return the upstream ``$select`` whitelist, including the result URL."""
+    return ",".join(dict.fromkeys((*fields, "urlproceso")))
 
 
 def _sanitize_contains(value: str) -> tuple[str, bool]:
@@ -765,6 +880,13 @@ def search_processes(
     entity: str = "",
     nit: str = "",
     department: str = "",
+    municipality: str = "",
+    unspsc: str = "",
+    modality: str = "",
+    status: str = "",
+    min_value: str = "",
+    max_value: str = "",
+    view: str = "full",
     since: str = "",
     until: str = "",
     limit: int = 20,
@@ -776,6 +898,19 @@ def search_processes(
     text = _clean_text("text", text, max_len=200)
     entity = _clean_text("entity", entity, max_len=200)
     department = _clean_text("department", department, max_len=120)
+    municipality = _clean_text("municipality", municipality, max_len=120)
+    modality = _clean_text("modality", modality, max_len=160)
+    status = _clean_text("status", status, max_len=160)
+    view = _normalize_view(view)
+    unspsc_code = _normalize_unspsc(unspsc)
+    min_value_norm = _normalize_amount("min_value", min_value)
+    max_value_norm = _normalize_amount("max_value", max_value)
+    if (
+        min_value_norm
+        and max_value_norm
+        and decimal.Decimal(min_value_norm) > decimal.Decimal(max_value_norm)
+    ):
+        raise ValueError("min_value must be lower than or equal to max_value")
     nit_value, nit_stripped = _normalize_nit(nit)
     since_norm = _normalize_bound(since, "since", end_of_day=False)
     until_norm = _normalize_bound(until, "until", end_of_day=True)
@@ -794,6 +929,27 @@ def search_processes(
     if department:
         clauses.append(f"departamento_entidad = {_soql_str(department)}")
         filters["department"] = department
+    if municipality:
+        clauses.append(_equivalence_clause("ciudad_entidad", municipality))
+        filters["municipality"] = municipality
+    if unspsc_code:
+        clauses.append(
+            "codigo_principal_de_categoria = "
+            f"{_soql_str(f'V1.{unspsc_code}')}"
+        )
+        filters["unspsc"] = unspsc_code
+    if modality:
+        clauses.append(_equivalence_clause("modalidad_de_contratacion", modality))
+        filters["modality"] = modality
+    if status:
+        clauses.append(_equivalence_clause("estado_del_procedimiento", status))
+        filters["status"] = status
+    if min_value_norm:
+        clauses.append(f"precio_base >= {min_value_norm}")
+        filters["min_value"] = min_value_norm
+    if max_value_norm:
+        clauses.append(f"precio_base <= {max_value_norm}")
+        filters["max_value"] = max_value_norm
     if entity:
         entity_safe, changed = _sanitize_contains(entity)
         filters["entity"] = entity
@@ -813,12 +969,14 @@ def search_processes(
         clauses.append(f"fecha_de_publicacion_del <= {_soql_str(until_norm)}")
         filters["until"] = until_norm
 
+    fields = _PROCESS_COMPACT_FIELDS if view == "compact" else _PROCESS_FIELDS
     params: list[tuple[str, str]] = []
     if text:
         params.append(("$q", text))
         filters["text"] = text
     if clauses:
         params.append(("$where", " AND ".join(clauses)))
+    params.append(("$select", _projection_select(fields)))
     params.append(("$limit", str(limit + 1)))
     params.append(("$offset", str(offset)))
     params.append(("$order", "fecha_de_publicacion_del DESC, :id"))
@@ -836,10 +994,34 @@ def search_processes(
     items_raw, has_more, next_offset = _paginate(
         rows, limit=limit, offset=offset, item_key="id_del_proceso"
     )
-    items, rejected_urls = _normalize_rows(items_raw, _PROCESS_FIELDS)
+    items, rejected_urls = _normalize_rows(items_raw, fields)
     if rejected_urls:
         notes.append(_rejected_url_note(rejected_urls))
 
+    if municipality or modality or status:
+        notes.append(
+            "Structured text filters use exact or case-insensitive equality on "
+            "the published value; they are not substring searches."
+        )
+    if unspsc_code:
+        notes.append(
+            f"The UNSPSC filter matches only the principal category code "
+            f"V1.{unspsc_code}; codes listed under additional categories are "
+            "not included."
+        )
+    if min_value_norm or max_value_norm:
+        notes.append(
+            "Value filters compare the reported numeric field precio_base "
+            "using plain decimal bounds without thousands separators or "
+            "exponent notation. The dataset does not establish currency or "
+            "unit semantics, so confirm the amount in the official record."
+        )
+    if view == "compact":
+        notes.append(
+            "The compact view requests only identifiers, phase/status, amount, "
+            "critical timestamps and the official link; the full view remains "
+            "the default."
+        )
     if text:
         notes.append(
             "The text filter uses Socrata full-text search ($q) and may match "
@@ -872,11 +1054,19 @@ def search_processes(
         filters=filters,
         order="fecha_de_publicacion_del DESC, :id",
     )
+    envelope["view"] = view
     query = {
         "text": text,
         "entity": entity,
         "nit": nit_value,
         "department": department,
+        "municipality": municipality,
+        "unspsc": unspsc_code or "",
+        "modality": modality,
+        "status": status,
+        "min_value": min_value_norm or "",
+        "max_value": max_value_norm or "",
+        "view": view,
         "since": since_norm or "",
         "until": until_norm or "",
         "limit": limit,
@@ -1089,6 +1279,14 @@ def search_contracts(
     contract_id: str = "",
     entity: str = "",
     nit: str = "",
+    department: str = "",
+    municipality: str = "",
+    unspsc: str = "",
+    modality: str = "",
+    status: str = "",
+    min_value: str = "",
+    max_value: str = "",
+    view: str = "full",
     limit: int = 20,
     offset: int = 0,
 ) -> dict[str, Any]:
@@ -1104,6 +1302,20 @@ def search_contracts(
     process_id = _clean_text("process_id", process_id, max_len=60)
     contract_id = _clean_text("contract_id", contract_id, max_len=60)
     entity = _clean_text("entity", entity, max_len=200)
+    department = _clean_text("department", department, max_len=120)
+    municipality = _clean_text("municipality", municipality, max_len=120)
+    modality = _clean_text("modality", modality, max_len=160)
+    status = _clean_text("status", status, max_len=160)
+    view = _normalize_view(view)
+    unspsc_code = _normalize_unspsc(unspsc)
+    min_value_norm = _normalize_amount("min_value", min_value)
+    max_value_norm = _normalize_amount("max_value", max_value)
+    if (
+        min_value_norm
+        and max_value_norm
+        and decimal.Decimal(min_value_norm) > decimal.Decimal(max_value_norm)
+    ):
+        raise ValueError("min_value must be lower than or equal to max_value")
     nit_value, nit_stripped = _normalize_nit(nit)
 
     if process_id and not _BDOS_RE.fullmatch(process_id.upper()):
@@ -1138,6 +1350,30 @@ def search_contracts(
     if nit_value:
         clauses.append(f"nit_entidad = {_soql_str(nit_value)}")
         filters["nit"] = nit_value
+    if department:
+        clauses.append(_equivalence_clause("departamento", department))
+        filters["department"] = department
+    if municipality:
+        clauses.append(_equivalence_clause("ciudad", municipality))
+        filters["municipality"] = municipality
+    if unspsc_code:
+        clauses.append(
+            "codigo_de_categoria_principal = "
+            f"{_soql_str(f'V1.{unspsc_code}')}"
+        )
+        filters["unspsc"] = unspsc_code
+    if modality:
+        clauses.append(_equivalence_clause("modalidad_de_contratacion", modality))
+        filters["modality"] = modality
+    if status:
+        clauses.append(_equivalence_clause("estado_contrato", status))
+        filters["status"] = status
+    if min_value_norm:
+        clauses.append(f"valor_del_contrato >= {min_value_norm}")
+        filters["min_value"] = min_value_norm
+    if max_value_norm:
+        clauses.append(f"valor_del_contrato <= {max_value_norm}")
+        filters["max_value"] = max_value_norm
     if entity:
         entity_safe, changed = _sanitize_contains(entity)
         filters["entity"] = entity
@@ -1153,9 +1389,11 @@ def search_contracts(
         else:
             notes.append("The entity filter was empty after sanitisation and was ignored.")
 
+    fields = _CONTRACT_COMPACT_FIELDS if view == "compact" else _CONTRACT_FIELDS
     params: list[tuple[str, str]] = []
     if clauses:
         params.append(("$where", " AND ".join(clauses)))
+    params.append(("$select", _projection_select(fields)))
     params.append(("$limit", str(limit + 1)))
     params.append(("$offset", str(offset)))
     params.append(("$order", "fecha_de_firma DESC, :id"))
@@ -1173,9 +1411,34 @@ def search_contracts(
     items_raw, has_more, next_offset = _paginate(
         rows, limit=limit, offset=offset, item_key="id_contrato"
     )
-    items, rejected_urls = _normalize_rows(items_raw, _CONTRACT_FIELDS)
+    items, rejected_urls = _normalize_rows(items_raw, fields)
     if rejected_urls:
         notes.append(_rejected_url_note(rejected_urls))
+
+    if department or municipality or modality or status:
+        notes.append(
+            "Structured text filters use exact or case-insensitive equality on "
+            "the published value; they are not substring searches."
+        )
+    if unspsc_code:
+        notes.append(
+            f"The UNSPSC filter matches only the principal category code "
+            f"V1.{unspsc_code}; codes listed under additional categories are "
+            "not included."
+        )
+    if min_value_norm or max_value_norm:
+        notes.append(
+            "Value filters compare the reported numeric field valor_del_contrato "
+            "using plain decimal bounds without thousands separators or exponent "
+            "notation. The dataset does not establish currency or unit semantics, "
+            "so confirm the amount in the official record."
+        )
+    if view == "compact":
+        notes.append(
+            "The compact view requests only identifiers, phase/status, amount, "
+            "critical timestamps and the official link; the full view remains "
+            "the default."
+        )
 
     notes.extend(
         _common_notes(
@@ -1201,11 +1464,20 @@ def search_contracts(
         filters=filters,
         order="fecha_de_firma DESC, :id",
     )
+    envelope["view"] = view
     query = {
         "process_id": process_id,
         "contract_id": contract_id,
         "entity": entity,
         "nit": nit_value,
+        "department": department,
+        "municipality": municipality,
+        "unspsc": unspsc_code or "",
+        "modality": modality,
+        "status": status,
+        "min_value": min_value_norm or "",
+        "max_value": max_value_norm or "",
+        "view": view,
         "limit": limit,
         "offset": offset,
     }
@@ -1239,11 +1511,61 @@ def sources() -> dict[str, Any]:
                 "query_lane": meta["query_lane"],
             }
         )
+
+    # The research lane owns the additional official datasets (for example PAA
+    # and contract history). Import it lazily so this core keeps working if the
+    # optional module is absent, and never perform network access here.
+    try:
+        from .research import research_sources
+    except ModuleNotFoundError as exc:
+        package = __package__ or "secop_colombia"
+        if exc.name != f"{package}.research":
+            raise
+        research_items: list[dict[str, Any]] = []
+    else:
+        research_items = list(research_sources())
+
+    # Research-catalogue entries can reference a dataset already listed by the
+    # core (for example the contract dataset used for history). Keep the first
+    # existing entry so the catalogue has one item per dataset_id.
+    seen_dataset_ids = {
+        item["dataset_id"]
+        for item in items
+        if isinstance(item, dict)
+        and isinstance(item.get("dataset_id"), str)
+        and item.get("dataset_id")
+    }
+    appended_research: list[dict[str, Any]] = []
+    for item in research_items:
+        if not isinstance(item, dict):
+            continue
+        dataset_id = item.get("dataset_id")
+        if isinstance(dataset_id, str) and dataset_id:
+            if dataset_id in seen_dataset_ids:
+                continue
+            seen_dataset_ids.add(dataset_id)
+        appended_research.append(item)
+    items.extend(appended_research)
+
+    dataset_ids: list[str] = []
+    for item in items:
+        dataset_id = item.get("dataset_id") if isinstance(item, dict) else None
+        if (
+            isinstance(dataset_id, str)
+            and dataset_id
+            and dataset_id not in dataset_ids
+        ):
+            dataset_ids.append(dataset_id)
+
     notes = [
-        "Static catalogue of verified official sources. Only the two SECOP II "
-        "datasets are queried by this core.",
-        "The SECOP I dataset f789-7hwg is listed as a verified reference only; "
-        "it is not queried by this core.",
+        "Static catalogue of verified official sources. This core queries the "
+        "two SECOP II datasets; the research lane can query additional automated "
+        "sources listed here.",
+        "query_lane=True marks a source automated somewhere in this kit (core or "
+        "research lane); query_lane=False marks a manual-only reference. "
+        "Building this catalogue performs no network access.",
+        "The SECOP I dataset f789-7hwg is listed as a verified manual reference "
+        "only; it is not queried by this core.",
         "The official SECOP II portal (community.secop.gov.co) may block "
         "automated clients. Links are preserved, but result URLs are never "
         "dereferenced by this core.",
@@ -1251,15 +1573,17 @@ def sources() -> dict[str, Any]:
         "Eficiente. Verify current metadata and update frequency on "
         "www.datos.gov.co.",
     ]
+    if appended_research:
+        notes.append(
+            "Additional research-lane sources are appended to this catalogue; "
+            "they are read-only references, and duplicate dataset ids keep the "
+            "first existing entry."
+        )
     return {
         "ok": True,
         "kind": "sources",
         "dataset_id": None,
-        "dataset_ids": [DATASETS[key]["dataset_id"] for key in (
-            "processes",
-            "contracts",
-            "secop_i_processes",
-        )],
+        "dataset_ids": dataset_ids,
         "source": {
             "catalog": "official SECOP public datasets",
             "attribution": _ATTRIBUTION,

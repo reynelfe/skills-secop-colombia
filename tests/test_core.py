@@ -13,6 +13,7 @@ import io
 import http.client
 import json
 import sys
+import types
 import unittest
 import urllib.error
 from pathlib import Path
@@ -110,18 +111,86 @@ class SourcesTests(unittest.TestCase):
         result = core.sources()
         self.assertTrue(result["ok"])
         self.assertEqual(result["kind"], "sources")
-        self.assertEqual(
-            result["dataset_ids"], ["p6dx-8zbt", "jbjy-vk9h", "f789-7hwg"]
-        )
         by_key = {item["key"]: item for item in result["items"]}
         self.assertTrue(by_key["processes"]["query_lane"])
         self.assertTrue(by_key["contracts"]["query_lane"])
         self.assertFalse(by_key["secop_i_processes"]["query_lane"])
         self.assertIn("secop_ii", result["official_links"])
         self.assertEqual(result["result_url_hosts"], ["community.secop.gov.co"])
-        self.assertEqual(result["count"], 3)
-        self.assertEqual(result["envelope"]["count"], 3)
+        self.assertGreaterEqual(result["count"], 3)
+        self.assertEqual(result["count"], len(result["items"]))
+        self.assertEqual(result["envelope"]["count"], result["count"])
+        for dataset_id in ("p6dx-8zbt", "jbjy-vk9h", "f789-7hwg"):
+            self.assertIn(dataset_id, result["dataset_ids"])
+        self.assertEqual(len(result["dataset_ids"]), len(set(result["dataset_ids"])))
+        self.assertEqual(
+            len({item["dataset_id"] for item in result["items"]}),
+            len(result["items"]),
+        )
+        by_dataset = {item["dataset_id"]: item for item in result["items"]}
+        self.assertEqual(by_dataset["p6dx-8zbt"]["key"], "processes")
+        self.assertEqual(by_dataset["jbjy-vk9h"]["key"], "contracts")
+        self.assertTrue(any("query_lane=True" in note for note in result["notes"]))
+        self.assertTrue(any("no network" in note for note in result["notes"]))
         self.assertTrue(any("never" in note for note in result["notes"]))
+
+    def test_research_sources_are_appended_with_their_metadata(self):
+        research = types.ModuleType("secop_colombia.research")
+        research.research_sources = lambda: [
+            {
+                "key": "paa",
+                "dataset_id": "9sue-ezhx",
+                "name": "SECOP II - Plan Anual de Adquisiciones",
+                "query_lane": True,
+                "role": "planning",
+            }
+        ]
+        with mock.patch.dict(sys.modules, {"secop_colombia.research": research}):
+            result = core.sources()
+        entries = {item["key"]: item for item in result["items"]}
+        self.assertIn("paa", entries)
+        self.assertEqual(entries["paa"]["dataset_id"], "9sue-ezhx")
+        self.assertEqual(entries["paa"]["role"], "planning")
+        self.assertIn("9sue-ezhx", result["dataset_ids"])
+        self.assertEqual(result["count"], 4)
+        self.assertEqual(result["envelope"]["count"], 4)
+
+    def test_research_duplicate_dataset_ids_keep_first_core_entry(self):
+        research = types.ModuleType("secop_colombia.research")
+        research.research_sources = lambda: [
+            {
+                "key": "contract_history",
+                "dataset_id": "jbjy-vk9h",
+                "name": "SECOP II - Contratos Electrónicos (history role)",
+                "query_lane": True,
+                "role": "history",
+            },
+            {
+                "key": "paa",
+                "dataset_id": "9sue-ezhx",
+                "name": "SECOP II - Plan Anual de Adquisiciones",
+                "query_lane": True,
+                "role": "planning",
+            },
+        ]
+        with mock.patch.dict(sys.modules, {"secop_colombia.research": research}):
+            result = core.sources()
+        self.assertEqual(
+            result["dataset_ids"],
+            ["p6dx-8zbt", "jbjy-vk9h", "f789-7hwg", "9sue-ezhx"],
+        )
+        self.assertEqual(result["count"], 4)
+        contracts_items = [
+            item for item in result["items"] if item["dataset_id"] == "jbjy-vk9h"
+        ]
+        self.assertEqual(len(contracts_items), 1)
+        self.assertEqual(contracts_items[0]["key"], "contracts")
+        self.assertEqual(
+            contracts_items[0]["name"], "SECOP II - Contratos Electrónicos"
+        )
+        self.assertNotIn(
+            "contract_history", {item["key"] for item in result["items"]}
+        )
 
 
 class SearchProcessesTests(unittest.TestCase):
@@ -168,6 +237,135 @@ class SearchProcessesTests(unittest.TestCase):
             result["items"][0]["id_del_portafolio"], "CO1.BDOS.11215609"
         )
         self.assertTrue(any("check-digit" in note for note in result["notes"]))
+
+    def test_structured_filters_and_compact_projection(self):
+        row = _process_row(
+            ciudad_entidad="Bucaramanga",
+            codigo_principal_de_categoria="V1.85171500",
+            modalidad_de_contratacion="Licitación pública",
+            estado_del_procedimiento="Publicado",
+            precio_base="235000000",
+            valor_total_adjudicacion="230000000",
+            adjudicado="Si",
+            fecha_de_ultima_publicaci="2026-01-03T00:00:00.000",
+            fecha_de_recepcion_de="2026-01-10T00:00:00.000",
+            fecha_de_apertura_efectiva="2026-01-11T00:00:00.000",
+            fecha_adjudicacion="2026-02-01T00:00:00.000",
+        )
+        with mock.patch.object(
+            core, "_http_get", return_value=([row], 200, PROCESS_URL)
+        ) as http_get:
+            result = core.search_processes(
+                municipality="bucaramanga",
+                unspsc="V1.85171500",
+                modality="licitación pública",
+                status="publicado",
+                min_value="100000000",
+                max_value="500000000",
+                view="compact",
+            )
+
+        _dataset_id, params = http_get.call_args.args
+        params_map = dict(params)
+        where = params_map["$where"]
+        self.assertIn("ciudad_entidad = 'bucaramanga'", where)
+        self.assertIn("lower(ciudad_entidad) = lower('bucaramanga')", where)
+        self.assertIn("codigo_principal_de_categoria = 'V1.85171500'", where)
+        self.assertIn("modalidad_de_contratacion = 'licitación pública'", where)
+        self.assertIn("estado_del_procedimiento = 'publicado'", where)
+        self.assertIn("precio_base >= 100000000", where)
+        self.assertIn("precio_base <= 500000000", where)
+
+        selected = params_map["$select"].split(",")
+        for field in (
+            "id_del_proceso",
+            "id_del_portafolio",
+            "fase",
+            "estado_del_procedimiento",
+            "precio_base",
+            "fecha_de_publicacion_del",
+            "urlproceso",
+        ):
+            self.assertIn(field, selected)
+        for forbidden in (
+            "nit_del_proveedor_adjudicado",
+            "nombre_del_proveedor",
+            "codigoproveedor",
+            "descripci_n_del_procedimiento",
+        ):
+            self.assertNotIn(forbidden, selected)
+
+        self.assertEqual(result["query"]["unspsc"], "85171500")
+        self.assertEqual(result["query"]["municipality"], "bucaramanga")
+        self.assertEqual(result["query"]["view"], "compact")
+        self.assertEqual(result["envelope"]["view"], "compact")
+        item = result["items"][0]
+        for field in (
+            "id_del_proceso",
+            "id_del_portafolio",
+            "fase",
+            "estado_del_procedimiento",
+            "precio_base",
+            "fecha_de_publicacion_del",
+            "urlproceso",
+        ):
+            self.assertIn(field, item)
+
+    def test_bare_unspsc_matches_only_stored_v1_variant(self):
+        with mock.patch.object(
+            core, "_http_get", return_value=([_process_row()], 200, PROCESS_URL)
+        ) as http_get:
+            result = core.search_processes(unspsc="85171500")
+        _dataset_id, params = http_get.call_args.args
+        self.assertEqual(
+            dict(params)["$where"],
+            "codigo_principal_de_categoria = 'V1.85171500'",
+        )
+        self.assertEqual(result["query"]["unspsc"], "85171500")
+        self.assertTrue(any("principal category code" in n for n in result["notes"]))
+
+    def test_full_view_projection_excludes_supplier_pii(self):
+        with mock.patch.object(
+            core, "_http_get", return_value=([_process_row()], 200, PROCESS_URL)
+        ) as http_get:
+            result = core.search_processes(nit="890201222")
+        _dataset_id, params = http_get.call_args.args
+        selected = dict(params)["$select"].split(",")
+        for field in ("id_del_proceso", "entidad", "nit_entidad", "precio_base", "urlproceso"):
+            self.assertIn(field, selected)
+        for forbidden in (
+            "nit_del_proveedor_adjudicado",
+            "nombre_del_proveedor",
+            "codigoproveedor",
+            "departamento_proveedor",
+            "ciudad_proveedor",
+        ):
+            self.assertNotIn(forbidden, selected)
+        self.assertEqual(result["query"]["view"], "full")
+
+    def test_invalid_structured_filters_raise_value_error(self):
+        invalid_calls = [
+            {"unspsc": "8517150"},
+            {"unspsc": "V1.851715000"},
+            {"unspsc": "V1.85171500 - Servicios"},
+            {"unspsc": "UNSPECIFIED"},
+            {"unspsc": "８５１７１５００"},
+            {"unspsc": 85171500},
+            {"min_value": "1.000.000"},
+            {"min_value": "1e6"},
+            {"min_value": "-1"},
+            {"min_value": "$1000"},
+            {"max_value": "1,000"},
+            {"min_value": "１０００"},
+            {"min_value": "1000", "max_value": "999"},
+            {"min_value": 1000},
+            {"view": "summary"},
+            {"view": None},
+        ]
+        for kwargs in invalid_calls:
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises(ValueError):
+                    core.search_processes(**kwargs)
 
     def test_pagination_uses_limit_plus_one_probe(self):
         rows = [_process_row(id_del_proceso=f"CO1.REQ.{i}") for i in range(21)]
@@ -377,6 +575,91 @@ class SearchContractsTests(unittest.TestCase):
         self.assertEqual(result["kind"], "contract_search")
         self.assertEqual(result["dataset_id"], "jbjy-vk9h")
         self.assertEqual(result["count"], 1)
+
+    def test_structured_filters_and_compact_projection(self):
+        row = _contract_row(
+            ciudad="Bucaramanga",
+            departamento="Santander",
+            codigo_de_categoria_principal="V1.85171500",
+            modalidad_de_contratacion="Contratación directa",
+            estado_contrato="En ejecución",
+            valor_del_contrato="235000000",
+        )
+        with mock.patch.object(
+            core, "_http_get", return_value=([row], 200, CONTRACT_URL)
+        ) as http_get:
+            result = core.search_contracts(
+                department="santander",
+                municipality="bucaramanga",
+                unspsc="85171500",
+                modality="contratación directa",
+                status="en ejecución",
+                min_value="1000000",
+                max_value="500000000",
+                view="compact",
+            )
+
+        _dataset_id, params = http_get.call_args.args
+        params_map = dict(params)
+        where = params_map["$where"]
+        self.assertIn("departamento = 'santander'", where)
+        self.assertIn("lower(departamento) = lower('santander')", where)
+        self.assertIn("ciudad = 'bucaramanga'", where)
+        self.assertIn("lower(ciudad) = lower('bucaramanga')", where)
+        self.assertIn("codigo_de_categoria_principal = 'V1.85171500'", where)
+        self.assertIn("modalidad_de_contratacion = 'contratación directa'", where)
+        self.assertIn("estado_contrato = 'en ejecución'", where)
+        self.assertIn("valor_del_contrato >= 1000000", where)
+        self.assertIn("valor_del_contrato <= 500000000", where)
+
+        selected = params_map["$select"].split(",")
+        for field in (
+            "id_contrato",
+            "proceso_de_compra",
+            "estado_contrato",
+            "valor_del_contrato",
+            "fecha_de_firma",
+            "urlproceso",
+        ):
+            self.assertIn(field, selected)
+        for forbidden in (
+            "documento_proveedor",
+            "identificaci_n_representante_legal",
+            "n_mero_de_cuenta",
+            "nombre_del_banco",
+            "nombre_ordenador_del_gasto",
+            "n_mero_de_documento_ordenador_del_gasto",
+        ):
+            self.assertNotIn(forbidden, selected)
+
+        self.assertEqual(result["query"]["department"], "santander")
+        self.assertEqual(result["query"]["municipality"], "bucaramanga")
+        self.assertEqual(result["query"]["unspsc"], "85171500")
+        self.assertEqual(result["query"]["view"], "compact")
+        self.assertEqual(result["envelope"]["view"], "compact")
+        item = result["items"][0]
+        for field in (
+            "id_contrato",
+            "proceso_de_compra",
+            "estado_contrato",
+            "valor_del_contrato",
+            "fecha_de_firma",
+            "urlproceso",
+        ):
+            self.assertIn(field, item)
+
+    def test_invalid_view_and_amounts_raise_value_error(self):
+        for kwargs in (
+            {"view": "summary"},
+            {"min_value": "1.000.000"},
+            {"max_value": "5e6"},
+            {"min_value": "-5"},
+            {"min_value": "１０００"},
+            {"min_value": "1000", "max_value": "999"},
+        ):
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises(ValueError):
+                    core.search_contracts(**kwargs)
 
     def test_process_portfolio_id_correlates_to_contracts(self):
         with mock.patch.object(
