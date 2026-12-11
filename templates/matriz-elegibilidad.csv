@@ -1,0 +1,10 @@
+requisito,exigido_por,fuente,evidencia,estado,brecha,responsable,notas
+RUP vigente y en firme,Pliego / Ley 1150,Consulta RUP,Certificado RUP [fecha],por_verificar,,[RESPONSABLE],Verificar renovación y anotación
+Experiencia UNSPSC tercer nivel,Pliego / RUP,Certificado RUP,[CODIGO] [VALOR SMMLV],por_verificar,,[RESPONSABLE],Confirmar código y valor
+Capacidad financiera,Pliego / RUP,Certificado RUP,[INDICADOR],por_verificar,,[RESPONSABLE],
+Capacidad organizacional,Pliego / RUP,Certificado RUP,[INDICADOR],por_verificar,,[RESPONSABLE],
+Capacidad residual (obra),Pliego,[CALCULO],[EVIDENCIA],por_verificar,,[RESPONSABLE],Solo si aplica
+Garantías,Pliego,[COTIZACION],[EVIDENCIA],por_verificar,,[RESPONSABLE],Costo y disponibilidad
+Requisitos MiPyme,Pliego / RUP,[CERTIFICADO],[EVIDENCIA],por_verificar,,[RESPONSABLE],Solo si aplica
+Documentos de la oferta,Pliego / SECOP,[CHECKLIST],[EVIDENCIA],por_verificar,,[RESPONSABLE],
+Cierre y adendas,Portal / cronograma,[FECHA],[EVIDENCIA],por_verificar,,[RESPONSABLE],Verificar versión vigente

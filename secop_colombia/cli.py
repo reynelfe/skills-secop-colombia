@@ -1,0 +1,372 @@
+"""Command-line interface for the read-only SECOP Colombia research toolkit.
+
+The CLI is a thin, JSON-only adapter over the core retrieval layer.  Success
+payloads are printed exactly as returned by the core (a dictionary); failures
+are printed as ``{"ok": false, "error": {...}}`` so they can be parsed by the
+same machine clients.  All output is UTF-8.
+
+Exit codes
+----------
+0   success (or ``--help``)
+1   upstream/network failure or missing core module
+2   invalid command-line arguments or invalid core arguments
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib
+import json
+import re
+import sys
+from typing import Any, Sequence
+
+__all__ = [
+    "CoreUnavailableError",
+    "build_parser",
+    "get_core",
+    "is_secop_error",
+    "main",
+]
+
+# The core lane owns ``secop_colombia.core``; there is no alternate module.
+_CORE_MODULE = "secop_colombia.core"
+_CORE_FUNCTIONS = ("search_processes", "get_process", "search_contracts", "sources")
+MAX_LIMIT = 100
+MAX_DETAIL_LIMIT = 200
+MAX_OFFSET = 1_000_000
+
+# ``_core`` doubles as a cache and as the test seam: tests may assign a fake
+# core object (or set it back to ``None``) without touching import machinery.
+_core: Any = None
+
+
+class CoreUnavailableError(RuntimeError):
+    """Raised when no module exposing the SECOP core interface is available."""
+
+
+class _CliError(Exception):
+    def __init__(self, code: int, kind: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.kind = kind
+
+
+def get_core() -> Any:
+    """Return ``secop_colombia.core`` or raise ``CoreUnavailableError``.
+
+    The lookup is lazy so importing this module (and ``--help``) never requires
+    the core, network access, or optional dependencies.
+    """
+
+    global _core
+    if _core is not None:
+        return _core
+
+    try:
+        module = importlib.import_module(_CORE_MODULE)
+    except Exception as exc:
+        raise CoreUnavailableError(
+            f"SECOP core module {_CORE_MODULE!r} is not available: {exc}"
+        ) from exc
+
+    missing = [name for name in _CORE_FUNCTIONS if not hasattr(module, name)]
+    if missing:
+        raise CoreUnavailableError(
+            f"SECOP core module {_CORE_MODULE!r} is missing: {', '.join(missing)}"
+        )
+
+    _core = module
+    return module
+
+
+def is_secop_error(exc: BaseException, core: Any | None = None) -> bool:
+    """Return True only for the core's own ``SecopError`` class."""
+
+    if core is None:
+        try:
+            core = get_core()
+        except Exception:
+            return False
+
+    exc_type = getattr(core, "SecopError", None)
+    return isinstance(exc_type, type) and isinstance(exc, exc_type)
+
+
+class _Parser(argparse.ArgumentParser):
+    """ArgumentParser that reports errors as exceptions instead of exiting."""
+
+    def error(self, message: str) -> None:  # type: ignore[override]
+        raise ValueError(message)
+
+
+def _bounded_digits(value: str, label: str, minimum: int, maximum: int) -> int:
+    if re.fullmatch(r"[0-9]+", value or "") is None:
+        raise argparse.ArgumentTypeError(
+            f"{label} must be a non-negative integer"
+        )
+    number = int(value, 10)
+    if not minimum <= number <= maximum:
+        raise argparse.ArgumentTypeError(
+            f"{label} must be between {minimum} and {maximum}"
+        )
+    return number
+
+
+def _limit(value: str) -> int:
+    return _bounded_digits(value, "limit", 1, MAX_LIMIT)
+
+
+def _detail_limit(value: str) -> int:
+    return _bounded_digits(value, "limit", 1, MAX_DETAIL_LIMIT)
+
+
+def _offset(value: str) -> int:
+    return _bounded_digits(value, "offset", 0, MAX_OFFSET)
+
+
+def _port(value: str) -> int:
+    return _bounded_digits(value, "port", 1, 65535)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = _Parser(
+        prog="secop",
+        description=(
+            "Read-only research tools for Colombian public procurement (SECOP). "
+            "Results are JSON; errors are JSON on stdout with a non-zero exit code."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  secop search --text hospital --entity Alcaldia --limit 20\n"
+            "  secop search --text exequiales --since 2025-01-01 --until 2025-12-31\n"
+            "  secop process SDS-SASI-007-2026 --nit 890201222\n"
+            "  secop contracts --contract-id CO1.PCCNTR.8720065\n"
+            "  secop sources\n"
+            "  secop serve --host 127.0.0.1 --port 8765\n"
+            "\n"
+            "Dates use ISO format (YYYY-MM-DD); check the official expediente\n"
+            "because exported data can lag behind the SECOP portal."
+        ),
+    )
+
+    sub = parser.add_subparsers(
+        dest="command",
+        required=True,
+        metavar="{search,process,contracts,sources,serve}",
+    )
+
+    search = sub.add_parser(
+        "search",
+        help="search procurement processes",
+        description="Search SECOP processes using public filters.",
+    )
+    search.add_argument("--text", default="", help="free-text query")
+    search.add_argument("--entity", default="", help="contracting entity name")
+    search.add_argument("--nit", default="", help="contracting entity NIT")
+    search.add_argument("--department", default="", help="department name")
+    search.add_argument(
+        "--since",
+        default="",
+        metavar="YYYY-MM-DD",
+        help="start date in ISO format (YYYY-MM-DD)",
+    )
+    search.add_argument(
+        "--until",
+        default="",
+        metavar="YYYY-MM-DD",
+        help="end date in ISO format (YYYY-MM-DD)",
+    )
+    search.add_argument(
+        "--limit",
+        type=_limit,
+        default=20,
+        metavar="N",
+        help=f"max results (1-{MAX_LIMIT})",
+    )
+    search.add_argument(
+        "--offset",
+        type=_offset,
+        default=0,
+        metavar="N",
+        help=f"results to skip (0-{MAX_OFFSET})",
+    )
+
+    process = sub.add_parser(
+        "process",
+        help="show one procurement process",
+        description="Fetch a single SECOP process by its reference.",
+    )
+    process.add_argument("reference", help="SECOP process reference")
+    process.add_argument("--nit", default="", help="contracting entity NIT")
+    process.add_argument(
+        "--limit",
+        type=_detail_limit,
+        default=30,
+        metavar="N",
+        help=f"max detail rows (1-{MAX_DETAIL_LIMIT})",
+    )
+
+    contracts = sub.add_parser(
+        "contracts",
+        help="search contracts",
+        description="Search SECOP contracts using public filters.",
+    )
+    contracts.add_argument("--process-id", dest="process_id", default="")
+    contracts.add_argument("--contract-id", dest="contract_id", default="")
+    contracts.add_argument("--entity", default="")
+    contracts.add_argument("--nit", default="")
+    contracts.add_argument(
+        "--limit",
+        type=_limit,
+        default=20,
+        metavar="N",
+        help=f"max results (1-{MAX_LIMIT})",
+    )
+    contracts.add_argument(
+        "--offset",
+        type=_offset,
+        default=0,
+        metavar="N",
+        help=f"results to skip (0-{MAX_OFFSET})",
+    )
+
+    sub.add_parser(
+        "sources",
+        help="list data sources and their status",
+        description="Describe the public sources used by the toolkit.",
+    )
+
+    serve = sub.add_parser(
+        "serve",
+        help="run the local read-only HTTP API",
+        description=(
+            "Start the local API. Only loopback hosts are accepted; the API "
+            "never binds to a public interface."
+        ),
+    )
+    serve.add_argument("--host", default="127.0.0.1", help="loopback host")
+    serve.add_argument("--port", type=_port, default=8765, metavar="N")
+
+    return parser
+
+
+def _configure_stdout() -> None:
+    reconfigure = getattr(sys.stdout, "reconfigure", None)
+    if reconfigure is not None:
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):  # pragma: no cover - unusual streams
+            pass
+
+
+def _write_json(payload: Any) -> None:
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2))
+    sys.stdout.write("\n")
+    sys.stdout.flush()
+
+
+def _error(kind: str, message: str) -> dict[str, Any]:
+    return {"ok": False, "error": {"type": kind, "message": message}}
+
+
+def _call_core(function: str, **kwargs: Any) -> dict[str, Any]:
+    try:
+        core = get_core()
+    except CoreUnavailableError as exc:
+        raise _CliError(1, "internal", str(exc)) from exc
+
+    try:
+        result = getattr(core, function)(**kwargs)
+    except ValueError as exc:
+        raise _CliError(2, "invalid", str(exc)) from exc
+    except Exception as exc:
+        if is_secop_error(exc, core):
+            raise _CliError(1, "upstream", str(exc)) from exc
+        raise _CliError(1, "internal", f"{type(exc).__name__}: {exc}") from exc
+
+    if isinstance(result, dict):
+        return result
+    return {"data": result}
+
+
+def _dispatch(args: argparse.Namespace) -> dict[str, Any]:
+    if args.command == "search":
+        return _call_core(
+            "search_processes",
+            text=args.text,
+            entity=args.entity,
+            nit=args.nit,
+            department=args.department,
+            since=args.since,
+            until=args.until,
+            limit=args.limit,
+            offset=args.offset,
+        )
+    if args.command == "process":
+        return _call_core(
+            "get_process",
+            reference=args.reference,
+            nit=args.nit,
+            limit=args.limit,
+        )
+    if args.command == "contracts":
+        return _call_core(
+            "search_contracts",
+            process_id=args.process_id,
+            contract_id=args.contract_id,
+            entity=args.entity,
+            nit=args.nit,
+            limit=args.limit,
+            offset=args.offset,
+        )
+    if args.command == "sources":
+        return _call_core("sources")
+    raise AssertionError(f"unhandled command: {args.command}")
+
+
+def _serve(args: argparse.Namespace) -> int:
+    try:
+        from . import api
+    except ImportError:  # pragma: no cover - direct script execution
+        import api  # type: ignore[no-redef]
+
+    try:
+        return api.serve(args.host, args.port)
+    except ValueError as exc:
+        _write_json(_error("usage", str(exc)))
+        return 2
+    except KeyboardInterrupt:  # pragma: no cover - interactive
+        return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run the CLI and return an exit code (does not call ``sys.exit``)."""
+
+    _configure_stdout()
+    parser = build_parser()
+
+    try:
+        args = parser.parse_args(list(argv) if argv is not None else None)
+    except SystemExit as exc:  # ``--help`` and ``--version``
+        return int(exc.code or 0)
+    except ValueError as exc:
+        _write_json(_error("usage", str(exc)))
+        return 2
+
+    if args.command == "serve":
+        return _serve(args)
+
+    try:
+        payload = _dispatch(args)
+    except _CliError as exc:
+        _write_json(_error(exc.kind, str(exc)))
+        return exc.code
+
+    _write_json(payload)
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "secop-colombia"
+version = "0.1.0"
+description = "Herramientas no oficiales de solo lectura para investigar contratación pública en Colombia"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = []
+
+[project.optional-dependencies]
+mcp = ["mcp>=1.12,<2"]
+
+[project.scripts]
+secop = "secop_colombia.cli:main"
+secop-api = "secop_colombia.api:main"
+secop-mcp = "secop_colombia.mcp_server:main"
+
+[tool.setuptools]
+packages = ["secop_colombia"]

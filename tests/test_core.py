@@ -1,0 +1,714 @@
+"""Offline stdlib unittest coverage for ``secop_colombia.core``.
+
+Run from the repository root:
+
+    python -m unittest discover -s tests -v
+
+No network access is used. The upstream HTTP layer is replaced with fakes.
+"""
+
+from __future__ import annotations
+
+import io
+import http.client
+import json
+import sys
+import unittest
+import urllib.error
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from secop_colombia import core  # noqa: E402
+
+
+PROCESS_URL = "https://www.datos.gov.co/resource/p6dx-8zbt.json"
+CONTRACT_URL = "https://www.datos.gov.co/resource/jbjy-vk9h.json"
+
+
+def _process_row(**overrides):
+    row = {
+        "id_del_proceso": "CO1.REQ.11412469",
+        "id_del_portafolio": "CO1.BDOS.11215609",
+        "referencia_del_proceso": "SDS-SASI-007-2026",
+        "nombre_del_procedimiento": "Servicios de aseo",
+        "entidad": "MUNICIPIO DE BUCARAMANGA",
+        "nit_entidad": "890201222",
+        "departamento_entidad": "Santander",
+        "fase": "Presentación de observaciones",
+        "estado_del_procedimiento": "Publicado",
+        "fecha_de_publicacion_del": "2026-01-02T00:00:00.000",
+        "urlproceso": {
+            "url": (
+                "https://community.secop.gov.co/Public/Tendering/"
+                "OpportunityDetail/Index?noticeUID=CO1.NTC.11310885"
+            )
+        },
+    }
+    row.update(overrides)
+    return row
+
+
+def _contract_row(**overrides):
+    row = {
+        "nombre_entidad": "GOBERNACION DEL VALLE",
+        "nit_entidad": "890399029",
+        "departamento": "Valle del Cauca",
+        "proceso_de_compra": "CO1.BDOS.1554307",
+        "id_contrato": "CO1.PCCNTR.1984757",
+        "referencia_del_contrato": "1.260-59.2-0113",
+        "estado_contrato": "Aprobado",
+        "fecha_de_firma": "2020-11-11T18:44:10.406",
+        "valor_del_contrato": "7600000",
+        "urlproceso": {"url": "https://community.secop.gov.co/example"},
+    }
+    row.update(overrides)
+    return row
+
+
+class _FakeResponse:
+    def __init__(self, body=b"[]", url=PROCESS_URL, status=200):
+        self._body = body
+        self._url = url
+        self.status = status
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+    def read(self, size=-1):
+        if size is None or size < 0:
+            return self._body
+        return self._body[:size]
+
+    def geturl(self):
+        return self._url
+
+
+class _FakeOpener:
+    def __init__(self, response=None, exc=None):
+        self.response = response
+        self.exc = exc
+        self.last_request = None
+        self.last_timeout = None
+
+    def open(self, request, timeout=None):
+        self.last_request = request
+        self.last_timeout = timeout
+        if self.exc is not None:
+            raise self.exc
+        return self.response
+
+
+class SourcesTests(unittest.TestCase):
+    def test_catalog_has_verified_datasets_and_flags(self):
+        result = core.sources()
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["kind"], "sources")
+        self.assertEqual(
+            result["dataset_ids"], ["p6dx-8zbt", "jbjy-vk9h", "f789-7hwg"]
+        )
+        by_key = {item["key"]: item for item in result["items"]}
+        self.assertTrue(by_key["processes"]["query_lane"])
+        self.assertTrue(by_key["contracts"]["query_lane"])
+        self.assertFalse(by_key["secop_i_processes"]["query_lane"])
+        self.assertIn("secop_ii", result["official_links"])
+        self.assertEqual(result["result_url_hosts"], ["community.secop.gov.co"])
+        self.assertEqual(result["count"], 3)
+        self.assertEqual(result["envelope"]["count"], 3)
+        self.assertTrue(any("never" in note for note in result["notes"]))
+
+
+class SearchProcessesTests(unittest.TestCase):
+    def test_builds_safe_filters_and_echoes_query(self):
+        rows = [_process_row() for _ in range(2)]
+        with mock.patch.object(
+            core, "_http_get", return_value=(rows, 200, PROCESS_URL)
+        ) as http_get:
+            result = core.search_processes(
+                text="aseo",
+                entity="O'Higgins",
+                nit="890201222-1",
+                department="Santander",
+                since="2026-01-01",
+                until="2026-01-31",
+                limit=10,
+                offset=5,
+            )
+
+        _dataset_id, params = http_get.call_args.args
+        params_map = dict(params)
+        self.assertEqual(params_map["$q"], "aseo")
+        self.assertEqual(params_map["$limit"], "11")
+        self.assertEqual(params_map["$offset"], "5")
+        where = params_map["$where"]
+        self.assertIn("nit_entidad = '890201222'", where)
+        self.assertIn("departamento_entidad = 'Santander'", where)
+        self.assertIn("contains(lower(entidad), 'o''higgins')", where)
+        self.assertIn("fecha_de_publicacion_del >= '2026-01-01T00:00:00'", where)
+        self.assertIn("fecha_de_publicacion_del <= '2026-01-31T23:59:59.999'", where)
+        self.assertNotIn("890201222-1", where)
+        self.assertEqual(result["kind"], "process_search")
+        self.assertEqual(result["dataset_id"], "p6dx-8zbt")
+        self.assertEqual(result["count"], 2)
+        self.assertEqual(result["query"]["nit"], "890201222")
+        self.assertEqual(result["envelope"]["limit"], 10)
+        self.assertEqual(result["envelope"]["offset"], 5)
+        self.assertEqual(result["envelope"]["returned"], 2)
+        self.assertFalse(result["envelope"]["has_more"])
+        self.assertIsNone(result["envelope"]["next_offset"])
+        self.assertIn("urlproceso", result["items"][0])
+        self.assertIsInstance(result["items"][0]["urlproceso"], str)
+        self.assertEqual(
+            result["items"][0]["id_del_portafolio"], "CO1.BDOS.11215609"
+        )
+        self.assertTrue(any("check-digit" in note for note in result["notes"]))
+
+    def test_pagination_uses_limit_plus_one_probe(self):
+        rows = [_process_row(id_del_proceso=f"CO1.REQ.{i}") for i in range(21)]
+        with mock.patch.object(
+            core, "_http_get", return_value=(rows, 200, PROCESS_URL)
+        ) as http_get:
+            result = core.search_processes(limit=20, offset=0)
+        _dataset_id, params = http_get.call_args.args
+        self.assertEqual(dict(params)["$limit"], "21")
+        self.assertEqual(dict(params)["$order"], "fecha_de_publicacion_del DESC, :id")
+        self.assertEqual(result["count"], 20)
+        self.assertTrue(result["envelope"]["has_more"])
+        self.assertTrue(result["envelope"]["truncated"])
+        self.assertEqual(result["envelope"]["next_offset"], 20)
+        self.assertTrue(any("offset=20" in note for note in result["notes"]))
+
+    def test_malformed_upstream_rows_raise_secoperror(self):
+        malformed_payloads = (
+            [1, 2, 3],
+            [{"referencia_del_proceso": "SDS-SASI-007-2026"}],
+            [{"id_del_proceso": None}],
+            [{"id_del_proceso": "   "}],
+        )
+        for payload in malformed_payloads:
+            with self.subTest(payload=payload):
+                with mock.patch.object(
+                    core, "_http_get", return_value=(payload, 200, PROCESS_URL)
+                ):
+                    with self.assertRaises(core.SecopError):
+                        core.search_processes(nit="890201222")
+
+    def test_empty_success_is_not_an_error(self):
+        with mock.patch.object(
+            core, "_http_get", return_value=([], 200, PROCESS_URL)
+        ):
+            result = core.search_processes(text="no-such-thing")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["count"], 0)
+        self.assertEqual(result["items"], [])
+        self.assertTrue(any("not an upstream failure" in n for n in result["notes"]))
+
+    def test_invalid_arguments_raise_value_error(self):
+        invalid_calls = [
+            {"limit": 0},
+            {"limit": 101},
+            {"offset": -1},
+            {"nit": "not-a-nit"},
+            {"since": "01/02/2026"},
+            {"since": "2026-02-01", "until": "2026-01-01"},
+            {"since": "2026-01-01T00:00:00Z"},
+            {"text": 123},
+        ]
+        for kwargs in invalid_calls:
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises(ValueError):
+                    core.search_processes(**kwargs)
+
+    def test_control_characters_rejected(self):
+        with self.assertRaises(ValueError):
+            core.search_processes(text="bad\x00text")
+
+
+class GetProcessTests(unittest.TestCase):
+    def test_req_identifier_uses_id_del_proceso(self):
+        with mock.patch.object(
+            core, "_http_get", return_value=([_process_row()], 200, PROCESS_URL)
+        ) as http_get:
+            result = core.get_process("co1.req.11412469")
+        _dataset_id, params = http_get.call_args.args
+        where = dict(params)["$where"]
+        self.assertEqual(where, "id_del_proceso = 'CO1.REQ.11412469'")
+        self.assertEqual(result["kind"], "process_detail")
+        self.assertEqual(result["query"]["variant"], "id_del_proceso")
+        self.assertEqual(result["count"], 1)
+        self.assertTrue(any("no single 'latest'" in n for n in result["notes"]))
+
+    def test_ntc_identifier_uses_urlproceso_prefix_and_exact(self):
+        with mock.patch.object(
+            core, "_http_get", return_value=([_process_row()], 200, PROCESS_URL)
+        ) as http_get:
+            result = core.get_process("CO1.NTC.11310885")
+        _dataset_id, params = http_get.call_args.args
+        where = dict(params)["$where"]
+        canonical = (
+            "https://community.secop.gov.co/Public/Tendering/"
+            "OpportunityDetail/Index?noticeUID=CO1.NTC.11310885"
+        )
+        self.assertIn(f"urlproceso = '{canonical}'", where)
+        self.assertIn(f"urlproceso.url = '{canonical}'", where)
+        self.assertIn(f"urlproceso.url like '{canonical}&%'", where)
+        self.assertNotIn(f"urlproceso.url like '{canonical}%'", where)
+        self.assertNotIn(f"like '%{canonical}", where)
+        self.assertEqual(result["query"]["variant"], "notice_uid")
+        self.assertTrue(any("zero result is not" in n for n in result["notes"]))
+
+    def test_ntc_prefix_collision_is_filtered_locally(self):
+        exact = _process_row()
+        longer = _process_row(
+            id_del_proceso="CO1.REQ.999999",
+            urlproceso={
+                "url": (
+                    "https://community.secop.gov.co/Public/Tendering/"
+                    "OpportunityDetail/Index?noticeUID=CO1.NTC.113108850"
+                    "&isFromPublicArea=True"
+                )
+            },
+        )
+        with mock.patch.object(
+            core, "_http_get", return_value=([longer, exact], 200, PROCESS_URL)
+        ):
+            result = core.get_process("CO1.NTC.11310885")
+        self.assertEqual(result["count"], 1)
+        self.assertEqual(result["items"][0]["id_del_proceso"], "CO1.REQ.11412469")
+        self.assertTrue(
+            any("Discarded 1 upstream row(s)" in n for n in result["notes"])
+        )
+
+    def test_row_notice_uid_extracts_exact_value(self):
+        self.assertEqual(
+            core._row_notice_uid(
+                {
+                    "urlproceso": {
+                        "url": "https://example.test/x?noticeUID=CO1.NTC.1&x=2"
+                    }
+                }
+            ),
+            "CO1.NTC.1",
+        )
+        self.assertIsNone(core._row_notice_uid({"urlproceso": "https://example.test/x"}))
+        self.assertIsNone(core._row_notice_uid({"urlproceso": None}))
+
+    def test_plain_reference_expands_optional_phase_suffix(self):
+        with mock.patch.object(
+            core,
+            "_http_get",
+            return_value=(
+                [
+                    _process_row(fase="Presentación de oferta"),
+                    _process_row(fase="Presentación de observaciones"),
+                ],
+                200,
+                PROCESS_URL,
+            ),
+        ) as http_get:
+            result = core.get_process("SDS-SASI-007-2026 (Presentación de oferta)")
+        _dataset_id, params = http_get.call_args.args
+        where = dict(params)["$where"]
+        self.assertIn("referencia_del_proceso = 'SDS-SASI-007-2026'", where)
+        self.assertIn("referencia_del_proceso like 'SDS-SASI-007-2026 (%'", where)
+        self.assertEqual(result["query"]["base_reference"], "SDS-SASI-007-2026")
+        self.assertEqual(result["count"], 2)
+
+    def test_reference_with_nit_narrows_with_and(self):
+        with mock.patch.object(
+            core, "_http_get", return_value=([_process_row()], 200, PROCESS_URL)
+        ) as http_get:
+            core.get_process("SDS-SASI-007-2026", nit="890201222")
+        _dataset_id, params = http_get.call_args.args
+        where = dict(params)["$where"]
+        self.assertIn("(referencia_del_proceso = 'SDS-SASI-007-2026'", where)
+        self.assertIn("nit_entidad = '890201222'", where)
+        self.assertIn(") AND nit_entidad", where)
+
+    def test_underscore_reference_is_exact_only(self):
+        with mock.patch.object(
+            core, "_http_get", return_value=([], 200, PROCESS_URL)
+        ) as http_get:
+            result = core.get_process("REF_WITH_UNDERSCORE")
+        _dataset_id, params = http_get.call_args.args
+        where = dict(params)["$where"]
+        self.assertEqual(where, "referencia_del_proceso = 'REF_WITH_UNDERSCORE'")
+        self.assertTrue(any("underscore" in n for n in result["notes"]))
+
+    def test_contract_identifier_is_rejected(self):
+        with self.assertRaises(ValueError):
+            core.get_process("CO1.PCCNTR.1984757")
+
+    def test_invalid_reference_raises_value_error(self):
+        for value in ("", "bad%reference", "a'b", "x" * 201):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    core.get_process(value)
+
+
+class SearchContractsTests(unittest.TestCase):
+    def test_bdos_and_pccntr_filters(self):
+        with mock.patch.object(
+            core, "_http_get", return_value=([_contract_row()], 200, CONTRACT_URL)
+        ) as http_get:
+            result = core.search_contracts(
+                process_id="co1.bdos.1554307",
+                contract_id="CO1.PCCNTR.1984757",
+                nit="890399029",
+                entity="GOBERNACION",
+                limit=5,
+                offset=2,
+            )
+        _dataset_id, params = http_get.call_args.args
+        params_map = dict(params)
+        where = params_map["$where"]
+        self.assertIn("proceso_de_compra = 'CO1.BDOS.1554307'", where)
+        self.assertIn("id_contrato = 'CO1.PCCNTR.1984757'", where)
+        self.assertIn("nit_entidad = '890399029'", where)
+        self.assertIn("contains(lower(nombre_entidad), 'gobernacion')", where)
+        self.assertEqual(params_map["$limit"], "6")
+        self.assertEqual(params_map["$offset"], "2")
+        self.assertEqual(result["kind"], "contract_search")
+        self.assertEqual(result["dataset_id"], "jbjy-vk9h")
+        self.assertEqual(result["count"], 1)
+
+    def test_process_portfolio_id_correlates_to_contracts(self):
+        with mock.patch.object(
+            core, "_http_get", return_value=([_process_row()], 200, PROCESS_URL)
+        ):
+            process = core.search_processes(nit="890201222")
+        bdos = process["items"][0]["id_del_portafolio"]
+        self.assertTrue(bdos.startswith("CO1.BDOS."))
+        with mock.patch.object(
+            core,
+            "_http_get",
+            return_value=(
+                [_contract_row(proceso_de_compra=bdos)],
+                200,
+                CONTRACT_URL,
+            ),
+        ):
+            contracts = core.search_contracts(process_id=bdos)
+        self.assertEqual(contracts["count"], 1)
+        self.assertEqual(contracts["items"][0]["proceso_de_compra"], bdos)
+
+    def test_contract_notes_are_not_duplicated(self):
+        with mock.patch.object(
+            core, "_http_get", return_value=([_contract_row()], 200, CONTRACT_URL)
+        ):
+            result = core.search_contracts(nit="890399029")
+        privacy_hits = [
+            n for n in result["notes"] if "Supplier document numbers" in n
+        ]
+        status_hits = [
+            n for n in result["notes"] if "not a real-time determination" in n
+        ]
+        self.assertEqual(len(privacy_hits), 1)
+        self.assertEqual(len(status_hits), 1)
+
+    def test_wrong_process_prefix_is_rejected_explicitly(self):
+        for process_id in ("CO1.REQ.11412469", "CO1.NTC.11310885", "890201222"):
+            with self.subTest(process_id=process_id):
+                with self.assertRaises(ValueError):
+                    core.search_contracts(process_id=process_id)
+
+    def test_wrong_contract_prefix_is_rejected_explicitly(self):
+        for contract_id in ("CO1.REQ.11412469", "CO1.BDOS.1554307", "1984757"):
+            with self.subTest(contract_id=contract_id):
+                with self.assertRaises(ValueError):
+                    core.search_contracts(contract_id=contract_id)
+
+    def test_without_filters_returns_bounded_page(self):
+        rows = [_contract_row(id_contrato=f"CO1.PCCNTR.{i}") for i in range(3)]
+        with mock.patch.object(
+            core, "_http_get", return_value=(rows, 200, CONTRACT_URL)
+        ) as http_get:
+            result = core.search_contracts(limit=2)
+        _dataset_id, params = http_get.call_args.args
+        self.assertEqual(dict(params)["$limit"], "3")
+        self.assertEqual(dict(params)["$order"], "fecha_de_firma DESC, :id")
+        self.assertEqual(result["count"], 2)
+        self.assertTrue(result["envelope"]["has_more"])
+        self.assertEqual(result["envelope"]["next_offset"], 2)
+
+    def test_malformed_contract_rows_raise_secoperror(self):
+        for payload in ([{"proceso_de_compra": "CO1.BDOS.1"}], ["not-a-row"]):
+            with self.subTest(payload=payload):
+                with mock.patch.object(
+                    core, "_http_get", return_value=(payload, 200, CONTRACT_URL)
+                ):
+                    with self.assertRaises(core.SecopError):
+                        core.search_contracts(nit="890399029")
+
+
+class PrivacyTests(unittest.TestCase):
+    def test_process_items_drop_supplier_and_personal_fields(self):
+        row = _process_row(
+            nit_del_proveedor_adjudicado="123456789",
+            nombre_del_proveedor="JUAN PEREZ",
+            codigoproveedor="P-1",
+            hidden_raw="LEAK",
+        )
+        with mock.patch.object(
+            core, "_http_get", return_value=([row], 200, PROCESS_URL)
+        ):
+            result = core.search_processes(nit="890201222")
+        item = result["items"][0]
+        for forbidden in (
+            "nit_del_proveedor_adjudicado",
+            "nombre_del_proveedor",
+            "codigoproveedor",
+            "hidden_raw",
+        ):
+            self.assertNotIn(forbidden, item)
+        self.assertNotIn("123456789", json.dumps(item, ensure_ascii=False))
+
+    def test_contract_items_drop_personal_ids_and_bank_fields(self):
+        row = _contract_row(
+            documento_proveedor="11706701",
+            tipo_doc_proveedor="Cédula de Ciudadanía",
+            identificaci_n_representante_legal="11706701",
+            n_mero_de_cuenta="455062133",
+            nombre_del_banco="Banco de Bogotá",
+            nombre_ordenador_del_gasto="Rigoberto",
+            n_mero_de_documento_ordenador_del_gasto="16844789",
+        )
+        with mock.patch.object(
+            core, "_http_get", return_value=([row], 200, CONTRACT_URL)
+        ):
+            result = core.search_contracts(nit="890399029")
+        item = result["items"][0]
+        for forbidden in (
+            "documento_proveedor",
+            "identificaci_n_representante_legal",
+            "n_mero_de_cuenta",
+            "nombre_del_banco",
+            "nombre_ordenador_del_gasto",
+            "n_mero_de_documento_ordenador_del_gasto",
+        ):
+            self.assertNotIn(forbidden, item)
+        dumped = json.dumps(item, ensure_ascii=False)
+        for value in ("11706701", "455062133", "16844789"):
+            self.assertNotIn(value, dumped)
+
+
+class ResultUrlTests(unittest.TestCase):
+    def test_safe_result_url_accepts_only_official_https(self):
+        good = (
+            "https://community.secop.gov.co/Public/Tendering/"
+            "OpportunityDetail/Index?noticeUID=CO1.NTC.1"
+        )
+        self.assertEqual(core._safe_result_url(good), (good, False))
+        self.assertEqual(
+            core._safe_result_url({"url": good}), (good, False)
+        )
+        self.assertEqual(core._safe_result_url(None), (None, False))
+        self.assertEqual(core._safe_result_url(""), (None, False))
+
+        rejected = (
+            "http://community.secop.gov.co/x",
+            "https://evil.example/x",
+            "https://community.secop.gov.co.evil.example/x",
+            "https://user@community.secop.gov.co/x",
+            "https://community.secop.gov.co:8443/x",
+            "ftp://community.secop.gov.co/x",
+            "//community.secop.gov.co/x",
+            "not a url",
+            "https://community.secop.gov.co/x\ninjected",
+        )
+        for value in rejected:
+            with self.subTest(value=value):
+                url, was_rejected = core._safe_result_url(value)
+                self.assertIsNone(url)
+                self.assertTrue(was_rejected)
+
+    def test_process_non_official_url_is_omitted_with_note(self):
+        row = _process_row(
+            urlproceso={"url": "https://evil.example/notice?noticeUID=CO1.NTC.1"}
+        )
+        with mock.patch.object(
+            core, "_http_get", return_value=([row], 200, PROCESS_URL)
+        ):
+            result = core.search_processes(nit="890201222")
+        self.assertNotIn("urlproceso", result["items"][0])
+        self.assertTrue(
+            any("Omitted 1 result URL" in n for n in result["notes"])
+        )
+        self.assertNotIn("evil.example", json.dumps(result, ensure_ascii=False))
+
+    def test_contract_non_official_url_is_omitted_with_note(self):
+        row = _contract_row(urlproceso={"url": "http://community.secop.gov.co/x"})
+        with mock.patch.object(
+            core, "_http_get", return_value=([row], 200, CONTRACT_URL)
+        ):
+            result = core.search_contracts(nit="890399029")
+        self.assertNotIn("urlproceso", result["items"][0])
+        self.assertTrue(
+            any("Omitted 1 result URL" in n for n in result["notes"])
+        )
+
+
+class HttpLayerTests(unittest.TestCase):
+    def test_redirect_is_refused(self):
+        handler = core._NoRedirect()
+        with self.assertRaises(core.SecopError) as ctx:
+            handler.redirect_request(
+                None, None, 302, "Found", {}, "https://evil.example/"
+            )
+        self.assertEqual(ctx.exception.status, 302)
+        self.assertIn("evil.example", json.dumps(ctx.exception.detail))
+
+    def test_final_url_must_stay_on_official_host(self):
+        core._verify_final_url(PROCESS_URL)
+        for url in (
+            "https://evil.example/resource/p6dx-8zbt.json",
+            "http://www.datos.gov.co/resource/p6dx-8zbt.json",
+            "https://www.datos.gov.co.evil.example/resource/p6dx-8zbt.json",
+        ):
+            with self.subTest(url=url):
+                with self.assertRaises(core.SecopError):
+                    core._verify_final_url(url)
+
+    def test_http_get_uses_official_url_and_bounded_timeout(self):
+        opener = _FakeOpener(_FakeResponse(body=b"[]"))
+        with mock.patch.object(core, "_OPENER", opener):
+            rows, status, final = core._http_get(
+                "p6dx-8zbt", [("$limit", "1")]
+            )
+        self.assertEqual(rows, [])
+        self.assertEqual(status, 200)
+        self.assertEqual(final, PROCESS_URL)
+        self.assertTrue(opener.last_request.full_url.startswith(PROCESS_URL))
+        self.assertEqual(opener.last_timeout, core.HTTP_TIMEOUT_SECONDS)
+        self.assertLessEqual(core.HTTP_TIMEOUT_SECONDS, 60)
+
+    def test_http_error_becomes_secoperror_with_detail(self):
+        body = json.dumps({"message": "Invalid SoQL"}).encode()
+        raw = io.BytesIO(body)
+        exc = urllib.error.HTTPError(PROCESS_URL, 400, "Bad Request", {}, raw)
+        opener = _FakeOpener(exc=exc)
+        with mock.patch.object(core, "_OPENER", opener):
+            with self.assertRaises(core.SecopError) as ctx:
+                core._http_get("p6dx-8zbt", [])
+        self.assertEqual(ctx.exception.status, 400)
+        self.assertEqual(ctx.exception.dataset_id, "p6dx-8zbt")
+        self.assertEqual(ctx.exception.detail["message"], "Invalid SoQL")
+        self.assertIn("Invalid SoQL", str(ctx.exception))
+
+    def test_http_get_rejects_non_dict_rows_when_identifier_required(self):
+        for body in (b'[1,2,3]', b'[{"other":"x"}]', b'[{"id_del_proceso":""}]'):
+            with self.subTest(body=body):
+                opener = _FakeOpener(_FakeResponse(body=body))
+                with mock.patch.object(core, "_OPENER", opener):
+                    with self.assertRaises(core.SecopError):
+                        core._http_get(
+                            "p6dx-8zbt",
+                            [],
+                            required_identifier="id_del_proceso",
+                        )
+
+    def test_http_get_allows_empty_array_with_required_identifier(self):
+        opener = _FakeOpener(_FakeResponse(body=b"[]"))
+        with mock.patch.object(core, "_OPENER", opener):
+            rows, status, _final = core._http_get(
+                "p6dx-8zbt", [], required_identifier="id_del_proceso"
+            )
+        self.assertEqual(rows, [])
+        self.assertEqual(status, 200)
+
+    def test_invalid_json_becomes_secoperror(self):
+        opener = _FakeOpener(_FakeResponse(body=b"not-json"))
+        with mock.patch.object(core, "_OPENER", opener):
+            with self.assertRaises(core.SecopError):
+                core._http_get("p6dx-8zbt", [])
+
+    def test_incomplete_http_read_becomes_secoperror(self):
+        class _Broken(_FakeResponse):
+            def read(self, size=-1):
+                raise http.client.IncompleteRead(b"partial")
+
+        opener = _FakeOpener(_Broken())
+        with mock.patch.object(core, "_OPENER", opener):
+            with self.assertRaises(core.SecopError):
+                core._http_get("p6dx-8zbt", [])
+
+    def test_json_object_error_envelope_becomes_secoperror(self):
+        body = json.dumps({"message": "bad request", "errorCode": "x"}).encode()
+        opener = _FakeOpener(_FakeResponse(body=body))
+        with mock.patch.object(core, "_OPENER", opener):
+            with self.assertRaises(core.SecopError) as ctx:
+                core._http_get("p6dx-8zbt", [])
+        self.assertIn("bad request", str(ctx.exception))
+
+    def test_body_cap_is_enforced(self):
+        opener = _FakeOpener(_FakeResponse(body=b"x" * 11))
+        with mock.patch.object(core, "_OPENER", opener), mock.patch.object(
+            core, "MAX_BODY_BYTES", 10
+        ):
+            with self.assertRaises(core.SecopError):
+                core._http_get("p6dx-8zbt", [])
+
+    def test_app_token_is_optional_and_sent_when_present(self):
+        opener = _FakeOpener(_FakeResponse(body=b"[]"))
+        with mock.patch.object(core, "_OPENER", opener), mock.patch.dict(
+            core.os.environ, {"SECOP_SOCRATA_APP_TOKEN": "secret-token"}
+        ):
+            core._http_get("p6dx-8zbt", [])
+        self.assertEqual(
+            opener.last_request.get_header("X-app-token"), "secret-token"
+        )
+
+        opener = _FakeOpener(_FakeResponse(body=b"[]"))
+        with mock.patch.object(core, "_OPENER", opener), mock.patch.dict(
+            core.os.environ, {}, clear=True
+        ):
+            core._http_get("p6dx-8zbt", [])
+        self.assertIsNone(opener.last_request.get_header("X-app-token"))
+
+
+class DateBoundTests(unittest.TestCase):
+    def test_date_only_bounds(self):
+        self.assertEqual(
+            core._normalize_bound("2026-01-02", "since", end_of_day=False),
+            "2026-01-02T00:00:00",
+        )
+        self.assertEqual(
+            core._normalize_bound("2026-01-02", "until", end_of_day=True),
+            "2026-01-02T23:59:59.999",
+        )
+        # The final millisecond-resolution second is included.
+        end = core._normalize_bound("2026-01-02", "until", end_of_day=True)
+        self.assertLess("2026-01-02T23:59:59.500", end)
+        self.assertLess("2026-01-02T23:59:59", end)
+
+    def test_naive_datetime_is_preserved(self):
+        self.assertEqual(
+            core._normalize_bound(
+                "2026-01-02 03:04:05", "since", end_of_day=False
+            ),
+            "2026-01-02T03:04:05",
+        )
+
+    def test_timezone_values_are_rejected_not_reinterpreted(self):
+        for value in (
+            "2026-01-02T00:00:00Z",
+            "2026-01-02T00:00:00-05:00",
+            "2026-01-02T00:00:00+0500",
+        ):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    core._normalize_bound(value, "since", end_of_day=False)
+
+    def test_invalid_calendar_date_rejected(self):
+        with self.assertRaises(ValueError):
+            core._normalize_bound("2026-02-30", "since", end_of_day=False)
+
+
+if __name__ == "__main__":
+    unittest.main()

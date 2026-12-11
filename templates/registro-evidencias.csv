@@ -1,0 +1,4 @@
+evidencia_id,afirmacion,tipo_fuente,url,dataset_id,consulta,fecha_consulta,campo,valor,confianza,notas
+E-001,El proceso esta publicado en SECOP II,portal,https://community.secop.gov.co/,[VACIO],consulta manual,2026-12-10T10:00:00-05:00,estado,Publicado,consistente,Verificar cronograma y adendas
+E-002,El valor adjudicado reportado es X,dataset,https://www.datos.gov.co/resource/p6dx-8zbt.json,p6dx-8zbt,id_del_proceso=CO1.REQ.0000000,2026-12-10T10:05:00-05:00,valor_total_adjudicacion,95000000,parcial,Contrastar con acto de adjudicacion
+E-003,El contrato corresponde al proceso,dataset,https://www.datos.gov.co/resource/jbjy-vk9h.json,jbjy-vk9h,proceso_de_compra=CO1.BDOS.0000000,2026-12-10T10:10:00-05:00,id_contrato,CO1.PCCNTR.0000000,por_verificar,Confirmar anclaje BDOS y documento
