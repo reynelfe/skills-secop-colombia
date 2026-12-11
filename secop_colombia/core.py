@@ -9,6 +9,10 @@ Scope and safety boundaries
   are copied exactly as published.
 * All outbound requests are pinned to the official Socrata host. Redirects are
   refused, response bodies are bounded and result URLs are never dereferenced.
+* A GET is retried at most once, only for transient failures (timeouts,
+  connection failures, incomplete responses and HTTP 502/503/504), after a
+  short deterministic pause. Validation, schema, size, redirect and HTTP 429
+  responses are never retried.
 * User input never becomes raw SoQL. Filter values are validated and quoted
   server-side; free text uses the Socrata ``$q`` parameter.
 
@@ -29,6 +33,8 @@ import http.client
 import json
 import os
 import re
+import ssl
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -53,6 +59,12 @@ SOCRATA_HOST = "www.datos.gov.co"
 SOCRATA_BASE = f"https://{SOCRATA_HOST}/resource"
 ALLOWED_NETLOC = SOCRATA_HOST
 HTTP_TIMEOUT_SECONDS = 20.0
+# Bounded retry policy: one extra attempt after a fixed, deterministic pause
+# (no jitter). The socket timeout applies per attempt; it is not a global
+# wall-clock deadline for the whole request.
+HTTP_RETRY_ATTEMPTS = 1
+HTTP_RETRY_DELAY_SECONDS = 0.5
+_RETRYABLE_HTTP_STATUSES = frozenset({502, 503, 504})
 MAX_BODY_BYTES = 8 * 1024 * 1024
 MAX_LIMIT = 100
 MAX_DETAIL_LIMIT = 200
@@ -302,6 +314,8 @@ _MONEY_RE = re.compile(r"^[0-9]{1,18}(?:\.[0-9]{1,2})?$")
 # digits.
 _UNSPSC_RE = re.compile(r"^(?:V1\.)?([0-9]{8})$", re.IGNORECASE)
 _VIEWS = frozenset({"full", "compact"})
+_TEXT_SCOPES = frozenset({"any", "title"})
+_UNSPSC_SCOPES = frozenset({"principal", "any"})
 
 
 def _require_int(name: str, value: Any, low: int, high: int) -> int:
@@ -366,6 +380,22 @@ def _normalize_unspsc(value: Any) -> str | None:
     return match.group(1)
 
 
+def _normalize_text_scope(value: Any) -> str:
+    """Validate the free-text scope; ``any`` keeps the historical ``$q`` mode."""
+    scope = _clean_text("text_scope", value, max_len=16)
+    if scope not in _TEXT_SCOPES:
+        raise ValueError("text_scope must be 'any' or 'title'")
+    return scope
+
+
+def _normalize_unspsc_scope(value: Any) -> str:
+    """Validate whether UNSPSC matching includes additional categories."""
+    scope = _clean_text("unspsc_scope", value, max_len=16)
+    if scope not in _UNSPSC_SCOPES:
+        raise ValueError("unspsc_scope must be 'principal' or 'any'")
+    return scope
+
+
 def _normalize_amount(name: str, value: Any) -> str | None:
     """Validate a reported numeric amount and return a canonical decimal string."""
     text = _clean_text(name, value, max_len=24)
@@ -408,6 +438,43 @@ def _sanitize_contains(value: str) -> tuple[str, bool]:
     """
     cleaned = re.sub(r"\s+", " ", value.replace("%", " ").replace("_", " ")).strip()
     return cleaned, cleaned != value.strip()
+
+
+def _exact_category_token_clauses(field: str, token: str) -> list[str]:
+    """Return server-side clauses that match ``token`` as an exact list item.
+
+    Socrata exposes ``starts_with``, ``contains`` and ``LIKE`` but not
+    ``ends_with`` or regular expressions. A live probe of ``p6dx-8zbt``
+    confirmed that ``categorias_adicionales`` stores ``V1<8 digits>`` tokens
+    separated by ``", "`` (for example ``V180111700, V180161500``) and that
+    all four positions below partition the exact matches. Requiring the
+    delimiters means a code cannot be found as a fragment of a longer token,
+    and because the filter is server-side pagination stays honest.
+    """
+    quoted = _soql_str(token)
+    return [
+        f"{field} = {quoted}",
+        f"starts_with({field}, {_soql_str(token + ',')})",
+        f"contains({field}, {_soql_str(', ' + token + ',')})",
+        f"{field} LIKE {_soql_str('%, ' + token)}",
+    ]
+
+
+def _unspsc_any_clauses(code: str) -> list[str]:
+    """Match principal or additional categories, exact-token only.
+
+    The principal column uses the dotted ``V1.<code>`` form. Additional
+    categories are published concatenated as ``V1<code>``; the dotted variant
+    is included defensively so either published encoding is matched exactly.
+    """
+    clauses = [
+        f"codigo_principal_de_categoria = {_soql_str(f'V1.{code}')}",
+    ]
+    for token in (f"V1{code}", f"V1.{code}"):
+        clauses.extend(
+            _exact_category_token_clauses("categorias_adicionales", token)
+        )
+    return clauses
 
 
 def _normalize_bound(value: Any, name: str, *, end_of_day: bool) -> str | None:
@@ -567,18 +634,44 @@ def _read_http_error(exc: urllib.error.HTTPError) -> Any:
         return raw.decode("utf-8", errors="replace")[:2000]
 
 
-def _http_get(
+def _retry_pause(seconds: float) -> None:
+    """Pause before the single bounded retry of a transient GET failure.
+
+    This module-level seam keeps the delay deterministic (no jitter, no
+    randomness) and lets tests replace the sleep without waiting.
+    """
+    time.sleep(seconds)
+
+
+class _RetryableFailure(SecopError):
+    """Internal marker for a transient failure eligible for one more attempt.
+
+    It never escapes :func:`_http_get`; an exhausted retry budget is re-raised
+    as a plain :class:`SecopError` so the public error contract is unchanged.
+    """
+
+
+_PERMANENT_URL_REASONS = (ssl.SSLError, ssl.CertificateError)
+
+
+def _is_retryable_url_error(reason: Any) -> bool:
+    """Return whether a ``URLError.reason`` describes a transient condition.
+
+    TLS handshake and certificate verification failures are trust or
+    configuration problems: repeating the same request cannot fix them, so
+    they are permanent. Timeouts, resets, refused connections and DNS blips
+    are treated as transient and receive the single bounded retry.
+    """
+    return not isinstance(reason, _PERMANENT_URL_REASONS)
+
+
+def _http_get_once(
     dataset_id: str,
     params: Sequence[tuple[str, str]],
     *,
     required_identifier: str | None = None,
 ) -> tuple[list[dict[str, Any]], int, str]:
-    """Fetch a Socrata resource and return ``(rows, status, final_url)``.
-
-    The response body is capped at :data:`MAX_BODY_BYTES`. Empty arrays are a
-    successful result. Non-list JSON, Socrata error envelopes and transport
-    failures raise :class:`SecopError`.
-    """
+    """Perform exactly one GET attempt and normalise its outcome."""
     query = urllib.parse.urlencode(list(params))
     url = f"{SOCRATA_BASE}/{dataset_id}.json?{query}"
     request = urllib.request.Request(url, method="GET")
@@ -595,7 +688,9 @@ def _http_get(
             _verify_final_url(response.geturl())
             body = response.read(MAX_BODY_BYTES + 1)
             status = int(getattr(response, "status", 200))
+            final_url = response.geturl()
     except SecopError:
+        # Includes redirect refusals and final-host violations: permanent.
         raise
     except urllib.error.HTTPError as exc:
         detail = _read_http_error(exc)
@@ -604,29 +699,52 @@ def _http_get(
             upstream_message = detail.get("message") or detail.get("error")
             if upstream_message:
                 message = f"{message}: {upstream_message}"
-        raise SecopError(
+        retryable = exc.code in _RETRYABLE_HTTP_STATUSES
+        if exc.code == 429:
+            # Rate limiting is never retried automatically: the caller must
+            # wait for the limit window to reset.
+            message = (
+                f"{message} (rate limited; wait before querying again instead "
+                "of retrying immediately)"
+            )
+        error_type = _RetryableFailure if retryable else SecopError
+        raise error_type(
             message,
             dataset_id=dataset_id,
             status=exc.code,
             detail=detail,
         ) from None
     except urllib.error.URLError as exc:
-        raise SecopError(
+        if not _is_retryable_url_error(exc.reason):
+            raise SecopError(
+                f"Permanent connection failure while querying {dataset_id}",
+                dataset_id=dataset_id,
+                detail=str(exc.reason),
+            ) from None
+        raise _RetryableFailure(
             f"Could not reach the official Socrata endpoint for {dataset_id}",
             dataset_id=dataset_id,
             detail=str(exc.reason),
         ) from None
-    except (TimeoutError, OSError) as exc:
+    except ssl.SSLError as exc:
         raise SecopError(
-            f"Network failure while querying {dataset_id}",
+            f"TLS failure while querying {dataset_id}",
             dataset_id=dataset_id,
             detail=str(exc),
         ) from None
     except http.client.HTTPException as exc:
-        raise SecopError(
+        # RemoteDisconnected also subclasses ConnectionResetError/OSError, so
+        # this branch must precede the generic OSError one.
+        raise _RetryableFailure(
             f"Incomplete HTTP response while querying {dataset_id}",
             dataset_id=dataset_id,
             detail=repr(exc),
+        ) from None
+    except (TimeoutError, OSError) as exc:
+        raise _RetryableFailure(
+            f"Network failure while querying {dataset_id}",
+            dataset_id=dataset_id,
+            detail=str(exc),
         ) from None
 
     if len(body) > MAX_BODY_BYTES:
@@ -664,7 +782,52 @@ def _http_get(
         )
     else:
         _validate_rows(payload, dataset_id=dataset_id)
-    return payload, status, response.geturl()
+    return payload, status, final_url
+
+
+def _http_get(
+    dataset_id: str,
+    params: Sequence[tuple[str, str]],
+    *,
+    required_identifier: str | None = None,
+) -> tuple[list[dict[str, Any]], int, str]:
+    """Fetch a Socrata resource with at most one transient-failure retry.
+
+    The response body is capped at :data:`MAX_BODY_BYTES`. Empty arrays are a
+    successful result. Non-list JSON, Socrata error envelopes and transport
+    failures raise :class:`SecopError`.
+
+    Only timeouts, connection failures, incomplete HTTP responses and HTTP
+    502/503/504 are retried, once, after :data:`HTTP_RETRY_DELAY_SECONDS`.
+    Filter validation happens before any request; schema, size, redirect,
+    JSON-shape and ``429`` responses are permanent and never retried. Each
+    attempt keeps the bounded :data:`HTTP_TIMEOUT_SECONDS` socket timeout,
+    which is per attempt and not a global wall-clock deadline.
+    """
+    attempts = 1 + HTTP_RETRY_ATTEMPTS
+    last_failure: _RetryableFailure | None = None
+    for attempt in range(attempts):
+        try:
+            return _http_get_once(
+                dataset_id,
+                params,
+                required_identifier=required_identifier,
+            )
+        except _RetryableFailure as exc:
+            last_failure = exc
+            if attempt + 1 < attempts:
+                _retry_pause(HTTP_RETRY_DELAY_SECONDS)
+    if last_failure is None:  # pragma: no cover - defensive
+        raise SecopError(
+            f"Could not query the official Socrata endpoint for {dataset_id}",
+            dataset_id=dataset_id,
+        )
+    raise SecopError(
+        str(last_failure),
+        dataset_id=last_failure.dataset_id,
+        status=last_failure.status,
+        detail=last_failure.detail,
+    ) from None
 
 
 # ---------------------------------------------------------------------------
@@ -877,11 +1040,13 @@ def _contract_privacy_note() -> str:
 def search_processes(
     *,
     text: str = "",
+    text_scope: str = "any",
     entity: str = "",
     nit: str = "",
     department: str = "",
     municipality: str = "",
     unspsc: str = "",
+    unspsc_scope: str = "principal",
     modality: str = "",
     status: str = "",
     min_value: str = "",
@@ -896,6 +1061,9 @@ def search_processes(
     limit = _require_int("limit", limit, 1, MAX_LIMIT)
     offset = _require_int("offset", offset, 0, MAX_OFFSET)
     text = _clean_text("text", text, max_len=200)
+    text_scope = _normalize_text_scope(text_scope)
+    if text_scope != "any" and not text:
+        raise ValueError("text is required when text_scope is 'title'")
     entity = _clean_text("entity", entity, max_len=200)
     department = _clean_text("department", department, max_len=120)
     municipality = _clean_text("municipality", municipality, max_len=120)
@@ -903,6 +1071,9 @@ def search_processes(
     status = _clean_text("status", status, max_len=160)
     view = _normalize_view(view)
     unspsc_code = _normalize_unspsc(unspsc)
+    unspsc_scope = _normalize_unspsc_scope(unspsc_scope)
+    if unspsc_scope != "principal" and not unspsc_code:
+        raise ValueError("unspsc is required when unspsc_scope is 'any'")
     min_value_norm = _normalize_amount("min_value", min_value)
     max_value_norm = _normalize_amount("max_value", max_value)
     if (
@@ -932,11 +1103,33 @@ def search_processes(
     if municipality:
         clauses.append(_equivalence_clause("ciudad_entidad", municipality))
         filters["municipality"] = municipality
-    if unspsc_code:
+    if text and text_scope == "title":
+        title_text, title_changed = _sanitize_contains(text)
+        if not title_text:
+            raise ValueError(
+                "text must contain at least one non-wildcard character when "
+                "text_scope is 'title'"
+            )
         clauses.append(
-            "codigo_principal_de_categoria = "
-            f"{_soql_str(f'V1.{unspsc_code}')}"
+            "contains(lower(nombre_del_procedimiento), "
+            f"{_soql_str(title_text.lower())})"
         )
+        filters["text"] = text
+        filters["text_scope"] = text_scope
+        if title_changed:
+            notes.append(
+                "The title filter contained SQL wildcard characters (% or _); "
+                "they were treated as spaces to keep the query literal."
+            )
+    if unspsc_code:
+        if unspsc_scope == "any":
+            clauses.append("(" + " OR ".join(_unspsc_any_clauses(unspsc_code)) + ")")
+            filters["unspsc_scope"] = unspsc_scope
+        else:
+            clauses.append(
+                "codigo_principal_de_categoria = "
+                f"{_soql_str(f'V1.{unspsc_code}')}"
+            )
         filters["unspsc"] = unspsc_code
     if modality:
         clauses.append(_equivalence_clause("modalidad_de_contratacion", modality))
@@ -969,11 +1162,16 @@ def search_processes(
         clauses.append(f"fecha_de_publicacion_del <= {_soql_str(until_norm)}")
         filters["until"] = until_norm
 
-    fields = _PROCESS_COMPACT_FIELDS if view == "compact" else _PROCESS_FIELDS
+    fields = list(_PROCESS_COMPACT_FIELDS if view == "compact" else _PROCESS_FIELDS)
+    if unspsc_scope == "any":
+        fields.append("categorias_adicionales")
     params: list[tuple[str, str]] = []
-    if text:
+    if text and text_scope == "any":
+        # Historical/default behaviour: the caller's text is sent unchanged as
+        # Socrata's full-text ``$q`` parameter.
         params.append(("$q", text))
         filters["text"] = text
+        filters["text_scope"] = text_scope
     if clauses:
         params.append(("$where", " AND ".join(clauses)))
     params.append(("$select", _projection_select(fields)))
@@ -1004,11 +1202,18 @@ def search_processes(
             "the published value; they are not substring searches."
         )
     if unspsc_code:
-        notes.append(
-            f"The UNSPSC filter matches only the principal category code "
-            f"V1.{unspsc_code}; codes listed under additional categories are "
-            "not included."
-        )
+        if unspsc_scope == "any":
+            notes.append(
+                "The UNSPSC filter matches the exact principal category and "
+                "exact additional-category tokens (V1<code> or V1.<code>); "
+                "codes embedded in longer tokens are not matched."
+            )
+        else:
+            notes.append(
+                f"The UNSPSC filter matches only the principal category code "
+                f"V1.{unspsc_code}; codes listed under additional categories are "
+                "not included."
+            )
     if min_value_norm or max_value_norm:
         notes.append(
             "Value filters compare the reported numeric field precio_base "
@@ -1023,10 +1228,16 @@ def search_processes(
             "the default."
         )
     if text:
-        notes.append(
-            "The text filter uses Socrata full-text search ($q) and may match "
-            "descriptions and identifiers, not only titles."
-        )
+        if text_scope == "title":
+            notes.append(
+                "The title filter is a case-insensitive substring search on "
+                "nombre_del_procedimiento only; Socrata $q is not used."
+            )
+        else:
+            notes.append(
+                "The text filter uses Socrata full-text search ($q) and may match "
+                "descriptions and identifiers, not only titles."
+            )
     if since_norm or until_norm:
         notes.append(
             "Date filters use fecha_de_publicacion_del as floating timestamps; no "
@@ -1057,11 +1268,13 @@ def search_processes(
     envelope["view"] = view
     query = {
         "text": text,
+        "text_scope": text_scope,
         "entity": entity,
         "nit": nit_value,
         "department": department,
         "municipality": municipality,
         "unspsc": unspsc_code or "",
+        "unspsc_scope": unspsc_scope,
         "modality": modality,
         "status": status,
         "min_value": min_value_norm or "",

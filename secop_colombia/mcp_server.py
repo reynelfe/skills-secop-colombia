@@ -81,17 +81,26 @@ def search_processes(
     until: str = "",
     limit: int = 20,
     offset: int = 0,
+    text_scope: str = "any",
+    unspsc_scope: str = "principal",
 ) -> dict[str, Any]:
-    """Search SECOP procurement processes with public filters."""
+    """Search SECOP processes. Text uses Socrata $q across fields, not just titles.
+
+    Set text_scope='title' to search only nombre_del_procedimiento. Set
+    unspsc_scope='any' to include exact additional-category matches. Try
+    singular/plural variants. Count is for the current page.
+    """
 
     return _invoke(
         "search_processes",
         text=text,
+        text_scope=text_scope,
         entity=entity,
         nit=nit,
         department=department,
         municipality=municipality,
         unspsc=unspsc,
+        unspsc_scope=unspsc_scope,
         modality=modality,
         status=status,
         min_value=min_value,
@@ -126,7 +135,10 @@ def search_contracts(
     limit: int = 20,
     offset: int = 0,
 ) -> dict[str, Any]:
-    """Search SECOP contracts with public filters."""
+    """Search SECOP contracts. Use full view for the published description and supplier name.
+
+    Supplier document numbers are omitted in both views.
+    """
 
     return _invoke(
         "search_contracts",
@@ -156,7 +168,10 @@ def search_paa(
     limit: int = 20,
     offset: int = 0,
 ) -> dict[str, Any]:
-    """Search the SECOP annual procurement plan (PAA) with public filters."""
+    """Search the SECOP annual procurement plan (PAA). Count is for the current page.
+
+    Check has_more and scan_truncated; zero matches do not prove nonpublication.
+    """
 
     return _invoke_research(
         "search_paa",

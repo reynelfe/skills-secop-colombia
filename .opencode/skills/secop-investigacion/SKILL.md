@@ -37,7 +37,9 @@ Skill de **solo lectura** para investigar contratación pública colombiana. Pro
 3. **Recupera** con filtros acotados:
    - `secop search --nit 900000000 --limit 20`
    - `secop search --text "servicio" --since 2025-01-01 --until 2025-12-31`
+   - `secop search --text exequial --text-scope title --since 2026-01-01 --until 2026-12-31`
    - `secop search --municipality Bucaramanga --unspsc 85171500 --view compact`
+   - `secop radar templates/radar-exequial.json --state radar-exequial.secop-state.json`
    - `secop paa --nit 890201222 --year 2026 --unspsc 85171500`
    - `secop process REFERENCIA --nit 900000000`
    - `secop contracts --nit 900000000 --limit 20`
@@ -48,7 +50,7 @@ Skill de **solo lectura** para investigar contratación pública colombiana. Pro
    - contrato: `id_contrato` (`CO1.PCCNTR`);
    - negocio: `p6dx.id_del_portafolio` ↔ `jbjy.proceso_de_compra` (`CO1.BDOS`).
 5. **Verifica en el portal** el expediente, cronograma, adendas y documentos. Si el acceso automatizado falla, registra el fallo y pide revisión humana.
-6. **Cuantifica** competencia y precios con comparables; declara moneda, unidad y tamaño de muestra. En el historial separa fuente sin coincidencias de fuente que falló y no sumes los valores de versiones o modificaciones.
+6. **Cuantifica** competencia y precios con comparables; declara moneda, unidad y tamaño de muestra. En el historial separa fuente sin coincidencias de fuente que falló y no sumes los valores de versiones o modificaciones. Para radares amplios, aplica el flujo de `docs/13-radar-e-historial.md`: variantes de texto y códigos como vías independientes, paginación con cobertura explícita, resultados parciales preservados y revisión de posibles republicaciones.
 7. **Registra evidencia** en `templates/registro-evidencias.csv` y llena `templates/ficha-proceso.md`.
 8. **Entrega** un informe corto con hallazgos, límites y siguiente paso. Si el objetivo es postular, pasa a la skill `secop-postulacion`.
 

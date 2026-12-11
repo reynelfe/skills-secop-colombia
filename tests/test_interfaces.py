@@ -51,11 +51,13 @@ class FakeCore:
         self,
         *,
         text: str = "",
+        text_scope: str = "any",
         entity: str = "",
         nit: str = "",
         department: str = "",
         municipality: str = "",
         unspsc: str = "",
+        unspsc_scope: str = "principal",
         modality: str = "",
         status: str = "",
         min_value: str = "",
@@ -70,11 +72,13 @@ class FakeCore:
             "search_processes",
             {
                 "text": text,
+                "text_scope": text_scope,
                 "entity": entity,
                 "nit": nit,
                 "department": department,
                 "municipality": municipality,
                 "unspsc": unspsc,
+                "unspsc_scope": unspsc_scope,
                 "modality": modality,
                 "status": status,
                 "min_value": min_value,
@@ -300,11 +304,13 @@ class CliTests(FakeCoreMixin):
             payload["params"],
             {
                 "text": "hospital",
+                "text_scope": "any",
                 "entity": "Alcaldía de Cali",
                 "nit": "900123456",
                 "department": "Valle del Cauca",
                 "municipality": "",
                 "unspsc": "",
+                "unspsc_scope": "principal",
                 "modality": "",
                 "status": "",
                 "min_value": "",
@@ -346,6 +352,25 @@ class CliTests(FakeCoreMixin):
         self.assertEqual(params["view"], "compact")
         for name in ("municipality", "unspsc", "modality", "status", "min_value", "max_value", "view"):
             self.assertIsInstance(params[name], str)
+
+    def test_search_forwards_text_and_unspsc_scopes(self) -> None:
+        code, out = self.run_cli(
+            "search",
+            "--text",
+            "aseo",
+            "--text-scope",
+            "title",
+            "--unspsc",
+            "48131501",
+            "--unspsc-scope",
+            "any",
+        )
+        self.assertEqual(code, 0)
+        params = json.loads(out)["params"]
+        self.assertEqual(params["text"], "aseo")
+        self.assertEqual(params["text_scope"], "title")
+        self.assertEqual(params["unspsc"], "48131501")
+        self.assertEqual(params["unspsc_scope"], "any")
 
     def test_invalid_view_is_usage_error(self) -> None:
         for command in (("search",), ("contracts",)):
@@ -822,6 +847,18 @@ class ApiTests(FakeCoreMixin):
         for name in ("municipality", "unspsc", "modality", "status", "min_value", "max_value", "view"):
             self.assertIsInstance(params[name], str)
 
+    def test_processes_forward_text_and_unspsc_scopes(self) -> None:
+        status, _, payload = self.request_json(
+            "/processes?text=aseo&text_scope=title&unspsc=48131501"
+            "&unspsc_scope=any"
+        )
+        self.assertEqual(status, 200)
+        params = payload["params"]
+        self.assertEqual(params["text"], "aseo")
+        self.assertEqual(params["text_scope"], "title")
+        self.assertEqual(params["unspsc"], "48131501")
+        self.assertEqual(params["unspsc_scope"], "any")
+
     def test_invalid_view_is_rejected(self) -> None:
         for path in ("/processes?view=summary", "/contracts?view=summary"):
             with self.subTest(path=path):
@@ -1058,7 +1095,10 @@ class ApiTests(FakeCoreMixin):
             "max_value",
             "view",
         }
-        self.assertTrue(expected_new <= param_names("/processes"))
+        self.assertTrue(
+            expected_new | {"text_scope", "unspsc_scope"}
+            <= param_names("/processes")
+        )
         self.assertTrue(expected_new | {"department"} <= param_names("/contracts"))
         self.assertEqual(
             param_names("/paa"),
@@ -1094,6 +1134,19 @@ class ApiTests(FakeCoreMixin):
         self.assertEqual(process_params["view"]["schema"]["default"], "full")
         self.assertEqual(
             process_params["view"]["schema"]["enum"], ["compact", "full"]
+        )
+        self.assertEqual(
+            process_params["text_scope"]["schema"]["default"], "any"
+        )
+        self.assertEqual(
+            process_params["text_scope"]["schema"]["enum"], ["any", "title"]
+        )
+        self.assertEqual(
+            process_params["unspsc_scope"]["schema"]["default"], "principal"
+        )
+        self.assertEqual(
+            process_params["unspsc_scope"]["schema"]["enum"],
+            ["principal", "any"],
         )
 
     def test_method_not_allowed(self) -> None:
@@ -1223,8 +1276,12 @@ class McpIntegrationTests(FakeCoreMixin):
             "max_value",
             "view",
         }
-        self.assertTrue(expected <= process_fields)
+        self.assertTrue(
+            expected | {"text_scope", "unspsc_scope"} <= process_fields
+        )
         self.assertTrue(expected | {"department"} <= contract_fields)
+        self.assertNotIn("text_scope", contract_fields)
+        self.assertNotIn("unspsc_scope", contract_fields)
         self.assertEqual(
             set(tools["search_paa"].inputSchema["properties"]),
             {"text", "entity", "nit", "year", "unspsc", "limit", "offset"},
@@ -1257,6 +1314,8 @@ class McpIntegrationTests(FakeCoreMixin):
                 "min_value": "1.000.000",
                 "max_value": "9.999.999",
                 "view": "compact",
+                "text_scope": "title",
+                "unspsc_scope": "any",
             },
         )
         params = payload["params"]
@@ -1264,6 +1323,8 @@ class McpIntegrationTests(FakeCoreMixin):
         self.assertEqual(params["min_value"], "1.000.000")
         self.assertEqual(params["max_value"], "9.999.999")
         self.assertEqual(params["view"], "compact")
+        self.assertEqual(params["text_scope"], "title")
+        self.assertEqual(params["unspsc_scope"], "any")
 
     def test_search_contracts_tool_forwards_department_and_filters(self) -> None:
         server = mcp_mod.build_server()

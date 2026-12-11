@@ -30,6 +30,22 @@ def verify_history(history, contract_id):
         verify(f"Historial / {key}", source, field, contract_id)
 
 
+def verify_process_search_extensions():
+    filters = {
+        "nit": "890201222",
+        "since": "2026-12-01",
+        "until": "2026-12-02",
+        "view": "compact",
+        "limit": 5,
+    }
+    verify("SECOP II filtro de título",
+           search_processes(text="exequial", text_scope="title", **filters),
+           "id_del_proceso", "CO1.REQ.11412469")
+    verify("SECOP II UNSPSC adicional",
+           search_processes(unspsc="48131501", unspsc_scope="any", **filters),
+           "id_del_proceso", "CO1.REQ.11412469")
+
+
 def main():
     contract_id = "CO1.PCCNTR.8720065"
     try:
@@ -40,6 +56,7 @@ def main():
                                    min_value="235000000", max_value="235000000",
                                    view="compact", limit=3)
         verify("SECOP II filtros + compacto", compact, "id_del_proceso", "CO1.REQ.11412469")
+        verify_process_search_extensions()
         verify("SECOP II PAA", search_paa(text="exequiales", nit="890201222", year=2026,
                                         unspsc="85171500", limit=10),
                "procesos_relacionados", "SDS-SASI-007-2026")

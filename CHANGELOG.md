@@ -1,5 +1,11 @@
 # Cambios
 
+## Sin publicar
+
+- Búsqueda opcional por título y por categorías UNSPSC adicionales en procesos; se conservan los filtros predeterminados.
+- Barrido reanudable por vías independientes desde `secop radar`, con páginas persistidas localmente y un resumen de cobertura.
+- Un reintento ante fallos transitorios de Socrata y metadatos de paginación PAA más precisos.
+
 ## 0.2.0
 
 - Radar del Plan Anual de Adquisiciones de SECOP II, con filtros por vigencia, entidad y UNSPSC.

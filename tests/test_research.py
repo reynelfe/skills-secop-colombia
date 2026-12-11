@@ -335,12 +335,14 @@ class PaaSearchTests(unittest.TestCase):
         rows = [
             _paa_row(id="a", categorias_unspsc="72101500"),
             _paa_row(id="b", categorias_unspsc="76111500"),
+            _paa_row(id="c", categorias_unspsc="V172101501"),
+            _paa_row(id="d", categorias_unspsc="V1.72101502 | V1.76111500"),
+            _paa_row(id="e", categorias_unspsc="721015000"),
         ]
         router = _Router({"9sue-ezhx": rows})
         with mock.patch.object(core, "_http_get", router):
             result = research.search_paa(unspsc="V172", limit=10)
-        self.assertEqual(result["count"], 1)
-        self.assertEqual(result["items"][0]["id"], "a")
+        self.assertEqual([item["id"] for item in result["items"]], ["a", "c", "d"])
         self.assertEqual(result["query"]["unspsc"], "72")
         self.assertEqual(result["query"]["unspsc_mode"], "family_prefix")
 
@@ -417,14 +419,42 @@ class PaaSearchTests(unittest.TestCase):
 
     def test_pagination_uses_limit_plus_one_probe(self):
         rows = [_paa_row(id=f"row{i}") for i in range(3)]
-        router = _Router({"9sue-ezhx": rows})
+
+        def page(dataset_id, params, required_identifier):
+            query = dict(params)
+            start = int(query["$offset"])
+            end = start + int(query["$limit"])
+            return (
+                rows[start:end], 200, "https://www.datos.gov.co/resource/9sue-ezhx.json"
+            )
+
+        router = _Router({"9sue-ezhx": page})
         with mock.patch.object(core, "_http_get", router):
             result = research.search_paa(nit="890201222", limit=2)
+            last = research.search_paa(
+                nit="890201222", limit=2, offset=result["envelope"]["next_offset"]
+            )
         self.assertEqual(result["count"], 2)
         self.assertTrue(result["envelope"]["has_more"])
+        self.assertFalse(result["envelope"]["scan_exhausted"])
         self.assertEqual(result["envelope"]["next_offset"], 2)
         self.assertEqual(dict(router.calls[0]["params"])["$limit"], "3")
         self.assertTrue(any("offset=2" in note for note in result["notes"]))
+        self.assertEqual(last["count"], 1)
+        self.assertFalse(last["envelope"]["has_more"])
+        self.assertTrue(last["envelope"]["scan_exhausted"])
+        self.assertIsNone(last["envelope"]["next_offset"])
+
+    def test_unspsc_short_source_page_can_still_have_more_matches(self):
+        rows = [_paa_row(id=f"row{i}", categorias_unspsc="76111500") for i in range(3)]
+        router = _Router({"9sue-ezhx": rows})
+        with mock.patch.object(core, "_http_get", router):
+            result = research.search_paa(unspsc="76111500", limit=2)
+        self.assertEqual(result["count"], 2)
+        self.assertTrue(result["envelope"]["has_more"])
+        self.assertEqual(result["envelope"]["next_offset"], 2)
+        self.assertTrue(result["envelope"]["scan_exhausted"])
+        self.assertFalse(result["envelope"]["scan_truncated"])
 
     def test_empty_success_is_not_an_error(self):
         router = _Router({"9sue-ezhx": []})
@@ -432,9 +462,20 @@ class PaaSearchTests(unittest.TestCase):
             result = research.search_paa(nit="890201222")
         self.assertTrue(result["ok"])
         self.assertEqual(result["count"], 0)
+        self.assertTrue(result["envelope"]["scan_exhausted"])
+        self.assertEqual(result["envelope"]["scanned_rows"], 0)
         self.assertTrue(
             any("not an upstream failure" in note for note in result["notes"])
         )
+
+    def test_upstream_failure_is_not_returned_as_empty(self):
+        failure = core.SecopError("Network failure", dataset_id="9sue-ezhx")
+        for filters in ({"year": 2027}, {"year": 2027, "unspsc": "85171500"}):
+            with self.subTest(filters=filters):
+                with mock.patch.object(core, "_http_get", side_effect=failure):
+                    with self.assertRaises(core.SecopError) as caught:
+                        research.search_paa(**filters)
+                self.assertEqual(caught.exception.dataset_id, "9sue-ezhx")
 
     def test_year_only_is_allowed_and_flagged_broad(self):
         router = _Router({"9sue-ezhx": []})

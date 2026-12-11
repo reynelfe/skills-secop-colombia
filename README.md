@@ -4,7 +4,7 @@ Herramientas no oficiales de **solo lectura** para encontrar procesos y contrato
 
 | Componente | Para qué sirve |
 |---|---|
-| CLI `secop` | Buscar compras planeadas, procesos y contratos, y consultar el historial de un contrato. Devuelve JSON. |
+| CLI `secop` | Buscar compras planeadas, procesos y contratos, consultar el historial de un contrato y reanudar barridos de varias consultas. Devuelve JSON. |
 | API `secop-api` | Usar las mismas consultas desde scripts o aplicaciones locales, con descripción OpenAPI. |
 | MCP `secop-mcp` | Dar a un asistente acceso a las consultas de solo lectura por `stdio`. |
 | Skills, guías y plantillas | Verificar pliego y adendas, comparar antecedentes y documentar la decisión de ofertar. |
@@ -24,6 +24,7 @@ python3 -m venv .venv
 .venv/bin/secop process CO1.NTC.11310885
 .venv/bin/secop contracts --contract-id CO1.PCCNTR.8720065
 .venv/bin/secop history CO1.PCCNTR.8720065 --limit 5
+.venv/bin/secop radar templates/radar-exequial.json --state radar-exequial.secop-state.json
 ```
 
 El proceso de ejemplo se usa para aprendizaje, no como alerta de una convocatoria abierta. Su aviso de oferta `CO1.NTC.11348342` era visible en el portal pero no en la exportación consultada. El contrato `CO1.PCCNTR.8720065` corresponde a **otro proceso**, de 2025. Para relacionar un proceso y sus contratos usa `id_del_portafolio` (`CO1.BDOS…`) con `secop contracts --process-id`, y confirma el vínculo en el expediente. Consulta `secop <comando> --help` para ver filtros y paginación. En Windows, usa el ejecutable equivalente en `.venv\Scripts\`.
